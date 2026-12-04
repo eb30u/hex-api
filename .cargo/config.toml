@@ -1,0 +1,7 @@
+# Windows builds link the C and C++ runtimes statically, so the binary starts
+# on a clean PC without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

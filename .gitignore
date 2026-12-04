@@ -1,0 +1,18 @@
+# Rust build output
+/target
+**/target
+
+# Local runtime state and secrets: never commit a real config.json
+config.json
+logs/
+*.log
+
+# Full previous Hex fork kept locally for reference (139 MB, not part of this rewrite)
+_archive/
+
+# Editor / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.swp

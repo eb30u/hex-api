@@ -1,0 +1,40 @@
+{
+  "hotkey": {
+    "alt": "left",
+    "mode": "hold_or_double_tap"
+  },
+  "sound": {
+    "enabled": true,
+    "theme": "thock",
+    "volume": 0.5
+  },
+  "hud": {
+    "position": "top"
+  },
+  "audio": {
+    "device": null,
+    "release_when_idle": true
+  },
+  "paste": {
+    "terminal_shift": false,
+    "copy_only": false,
+    "keep_on_clipboard": false
+  },
+  "live": {
+    "enabled": true,
+    "model": "gemini-3.5-transcribe-live",
+    "mode": "smart",
+    "custom_vocabulary": [],
+    "fallback_to_rest": true
+  },
+  "proxy": {
+    "mode": "auto",
+    "url": null,
+    "require": true
+  },
+  "import_hex_settings": true,
+  "cloud_stt": {
+    "selected": null,
+    "profiles": []
+  }
+}
