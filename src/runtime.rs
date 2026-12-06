@@ -226,6 +226,7 @@ pub fn run(
                 if let Some(failed) = recording.take() {
                     failed.cancel();
                 }
+                live_text.end();
                 sound::retract_start();
                 sound::play(Tone::Error);
                 hud.send(HudEvent::Failed);
@@ -252,6 +253,7 @@ pub fn run(
                 tracing::info!("reached 5-minute API recording limit; submitting automatically");
                 let session = recording.take().unwrap();
                 submit_recording(session, &config, &hud, &live_text, &mut next_job_id, &cancel);
+                live_text.end();
             }
             continue;
         };
@@ -279,6 +281,7 @@ pub fn run(
                     }
                     Err(err) => {
                         tracing::error!(%err, "failed to open microphone");
+                        live_text.end();
                         sound::retract_start();
                         sound::play(Tone::Error);
                         hud.send(HudEvent::Failed);

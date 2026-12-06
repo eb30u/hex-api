@@ -17,7 +17,8 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
     VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -363,6 +364,7 @@ impl HookState {
         }
 
         if vk == VK_LMENU || vk == VK_RMENU {
+            let was_target_down = self.target_alt_down();
             if vk == VK_LMENU {
                 self.left_alt_down = is_down;
             } else {
@@ -378,6 +380,18 @@ impl HookState {
                 && time.saturating_sub(self.left_ctrl_down_at) <= 25
             {
                 return;
+            }
+            // Windows enters keyboard "menu mode" (SC_KEYMENU) whenever Alt alone is
+            // pressed and released with no other key in between — this is what makes
+            // the foreground app (editors, terminals, Claude Code) act as if a Tab or
+            // menu-navigation key fired right as dictation starts, and later steals the
+            // paste keystroke. A single inert, injected Ctrl tap right as the real Alt
+            // goes down is enough to break that "lone Alt" sequence for Windows, without
+            // holding any modifier down for the whole recording (which would otherwise
+            // change the meaning of scroll/click while dictating). It never reaches our
+            // own hotkey logic (tagged HEX_INJECTED, filtered in `hook_proc`).
+            if !was_target_down && is_down {
+                inject_alt_menu_guard_tap();
             }
             if is_down {
                 self.on_alt_down(time);
@@ -508,6 +522,29 @@ impl HookState {
             }
         }
         let _ = (VK_MENU, VK_LWIN, VK_RWIN);
+    }
+}
+
+/// Sends a synthetic, HEX_INJECTED-tagged Ctrl key edge paired with each real Alt
+/// edge. See the call site in `on_key` for why this exists.
+/// Sends a single, inert, HEX_INJECTED-tagged Ctrl tap (down then up) right as
+/// the real Alt edge begins. See the call site in `on_key` for why this exists.
+fn inject_alt_menu_guard_tap() {
+    let input = |flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_CONTROL,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: HEX_INJECTED,
+            },
+        },
+    };
+    let inputs = [input(0), input(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
     }
 }
 

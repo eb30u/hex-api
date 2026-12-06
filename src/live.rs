@@ -384,7 +384,9 @@ fn connect_with_key(
     req.headers_mut().insert("x-goog-api-key", header_val);
 
     let tcp = proxy::connect_tcp_for_ws(target.ws_url, target.host, target.port, target.proxy)
-        .map_err(|e| (e, Duration::from_secs(15)))?;
+        // Not a key-specific failure (proxy/network issue affects every key equally);
+        // cooling the key here would also poison the REST fallback's shared key pool.
+        .map_err(|e| (e, Duration::ZERO))?;
 
     let (mut ws, _) = client_tls_with_config(req, tcp, None, None).map_err(|err| match err {
         HandshakeError::Failure(WsError::Http(resp)) => {

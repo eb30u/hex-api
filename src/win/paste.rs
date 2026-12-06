@@ -239,6 +239,13 @@ impl WindowsPaster {
                 .application
                 .as_deref()
                 .is_some_and(|s| TERMINAL_STEMS.contains(&s));
+        tracing::info!(
+            application = ?target.application,
+            class = %target.class,
+            focus_class = ?target.focus_class,
+            use_shift,
+            "pasting transcript into foreground window"
+        );
         if let Err(err) = send_paste_shortcut(use_shift) {
             self.restore.lock().unwrap_or_else(|e| e.into_inner()).keep();
             return Err(err);
