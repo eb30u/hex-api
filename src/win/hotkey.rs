@@ -1,7 +1,8 @@
-//! Low-level Windows keyboard hook for the Alt dictation key.
-//! Handles Left/Right/Both Alt, chord rejection (Alt+Tab, Alt+F4, etc.),
-//! AltGr filtering (LCtrl + RAlt), Hold / Toggle / HoldOrDoubleTap modes,
-//! and automatic hook re-arming when foreground apps or timeouts silence hooks.
+//! Low-level Windows keyboard hook for the dictation hotkey (`Ctrl + Win` or `Alt`).
+//! Handles modifier chords, chord rejection (`Ctrl+Win+D`, `Alt+Tab`, etc.),
+//! Windows Start-menu release masking (`MASK_KEY`), AltGr filtering (`LCtrl + RAlt`),
+//! Hold / Toggle / HoldOrDoubleTap modes, and automatic hook re-arming when
+//! foreground apps or timeouts silence hooks.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -18,20 +19,24 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
-    VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
-use crate::config::{AltSide, HotkeyMode};
+use crate::config::{AltSide, HotkeyConfig, HotkeyMode, HotkeyTrigger};
 
 pub const HEX_INJECTED: usize = 0x4845_5831; // "HEX1"
+
+/// Unassigned virtual key injected before a suppressed `Win` release so Windows
+/// sees a chord instead of a lone `Win` tap and keeps the Start menu closed.
+const MASK_KEY: u16 = 0xE8;
 
 const DOUBLE_TAP_WINDOW_MS: u32 = 340;
 const TAP_MAX_MS: u32 = 280;
@@ -67,7 +72,8 @@ pub struct HotkeyMonitor {
 }
 
 impl HotkeyMonitor {
-    pub fn start(side: AltSide, mode: HotkeyMode) -> Result<Self> {
+    pub fn start(config: &HotkeyConfig) -> Result<Self> {
+        let hotkey = config.clone();
         let (tx, events) = mpsc::sync_channel(64);
         let (id_tx, id_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -89,7 +95,7 @@ impl HotkeyMonitor {
                 FIRST_KEY_LOGGED.store(false, Ordering::Relaxed);
                 REARM_FAILED_LOGGED.store(false, Ordering::Relaxed);
 
-                install_hook_state(tx, side, mode);
+                install_hook_state(tx, &hotkey);
                 let hook = install_keyboard_hook();
                 if hook.is_null() {
                     let err = std::io::Error::last_os_error();
@@ -311,24 +317,61 @@ enum CaptureState {
     Held { pressed_at: u32 },
     /// Waiting after first quick tap to see if a second tap locks hands-free.
     FirstTapReleased { released_at: u32 },
-    /// Hands-free locked (from double-tap or Toggle mode); next Alt press stops.
+    /// Hands-free locked (from double-tap or Toggle mode); next trigger press stops.
     Locked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookAction {
+    GuardAlt,
+    Pass,
+    /// Suppress a `Win` key-up and replay `[MASK_KEY down/up, win up]` so Start stays closed.
+    MaskRelease,
 }
 
 struct HookState {
     tx: SyncSender<HotkeyEvent>,
+    trigger: HotkeyTrigger,
     side: AltSide,
     mode: HotkeyMode,
     left_alt_down: bool,
     right_alt_down: bool,
     left_ctrl_down: bool,
+    right_ctrl_down: bool,
+    left_win_down: bool,
+    right_win_down: bool,
+    left_shift_down: bool,
+    right_shift_down: bool,
     left_ctrl_down_at: u32,
     state: CaptureState,
-    /// Ignore key-up after a chord or cancel until Alt is physically released.
+    /// Ignore presses/releases after a lock, toggle, chord, or cancel until trigger keys release.
     suppressed_until_release: bool,
+    /// Mask the next `Win` key-up when a `Ctrl+Win` shortcut triggered a dictation action.
+    mask_win_release: bool,
 }
 
 impl HookState {
+    fn new(tx: SyncSender<HotkeyEvent>, config: &HotkeyConfig) -> Self {
+        Self {
+            tx,
+            trigger: config.trigger,
+            side: config.alt,
+            mode: config.mode,
+            left_alt_down: false,
+            right_alt_down: false,
+            left_ctrl_down: false,
+            right_ctrl_down: false,
+            left_win_down: false,
+            right_win_down: false,
+            left_shift_down: false,
+            right_shift_down: false,
+            left_ctrl_down_at: 0,
+            state: CaptureState::Idle,
+            suppressed_until_release: false,
+            mask_win_release: false,
+        }
+    }
+
     fn matches_alt_vk(&self, vk: u16) -> bool {
         match self.side {
             AltSide::Left => vk == VK_LMENU,
@@ -345,95 +388,158 @@ impl HookState {
         }
     }
 
+    fn ctrl_down(&self) -> bool {
+        self.left_ctrl_down || self.right_ctrl_down
+    }
+
+    fn win_down(&self) -> bool {
+        self.left_win_down || self.right_win_down
+    }
+
+    fn alt_down(&self) -> bool {
+        self.left_alt_down || self.right_alt_down
+    }
+
+    fn shift_down(&self) -> bool {
+        self.left_shift_down || self.right_shift_down
+    }
+
+    fn is_trigger_vk(&self, vk: u16) -> bool {
+        match self.trigger {
+            HotkeyTrigger::Alt => self.matches_alt_vk(vk),
+            HotkeyTrigger::CtrlWin => {
+                matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_LWIN | VK_RWIN)
+            }
+        }
+    }
+
+    fn trigger_complete(&self) -> bool {
+        match self.trigger {
+            HotkeyTrigger::Alt => self.target_alt_down(),
+            HotkeyTrigger::CtrlWin => self.ctrl_down() && self.win_down(),
+        }
+    }
+
+    fn trigger_any_down(&self) -> bool {
+        match self.trigger {
+            HotkeyTrigger::Alt => self.target_alt_down(),
+            HotkeyTrigger::CtrlWin => self.ctrl_down() || self.win_down(),
+        }
+    }
+
+    fn extra_modifier_down(&self) -> bool {
+        match self.trigger {
+            HotkeyTrigger::Alt => false,
+            HotkeyTrigger::CtrlWin => self.alt_down() || self.shift_down(),
+        }
+    }
+
+    fn update_modifier(&mut self, vk: u16, is_down: bool, time: u32) {
+        match vk {
+            VK_LCONTROL => {
+                self.left_ctrl_down = is_down;
+                if is_down {
+                    self.left_ctrl_down_at = time;
+                }
+            }
+            VK_RCONTROL => self.right_ctrl_down = is_down,
+            VK_LWIN => self.left_win_down = is_down,
+            VK_RWIN => self.right_win_down = is_down,
+            VK_LMENU => self.left_alt_down = is_down,
+            VK_RMENU => self.right_alt_down = is_down,
+            VK_LSHIFT => self.left_shift_down = is_down,
+            VK_RSHIFT => self.right_shift_down = is_down,
+            _ => {}
+        }
+    }
+
     fn emit(&self, event: HotkeyEvent) {
         let _ = self.tx.try_send(event);
     }
 
-    fn on_key(&mut self, vk: u16, is_down: bool, time: u32) {
-        // Track Left Ctrl for AltGr detection (Windows sends LCtrl + RAlt together).
-        if vk == VK_LCONTROL {
-            self.left_ctrl_down = is_down;
-            if is_down {
-                self.left_ctrl_down_at = time;
-            }
-            // If user holds Left Alt then presses LCtrl -> chord.
-            if is_down && matches!(self.state, CaptureState::Held { .. }) {
-                self.abort_chord();
-            }
-            return;
-        }
+    fn on_key(&mut self, vk: u16, is_down: bool, time: u32) -> HookAction {
+        let was_alt_down = self.target_alt_down();
+        self.update_modifier(vk, is_down, time);
 
-        if vk == VK_LMENU || vk == VK_RMENU {
-            let was_target_down = self.target_alt_down();
-            if vk == VK_LMENU {
-                self.left_alt_down = is_down;
-            } else {
-                self.right_alt_down = is_down;
-            }
-            if !self.matches_alt_vk(vk) {
-                return;
-            }
+        if self.is_trigger_vk(vk) {
             // AltGr check: Right Alt paired with a just-pressed Left Ctrl.
-            if vk == VK_RMENU
+            if self.trigger == HotkeyTrigger::Alt
+                && vk == VK_RMENU
                 && is_down
                 && self.left_ctrl_down
                 && time.saturating_sub(self.left_ctrl_down_at) <= 25
             {
-                return;
-            }
-            // Windows enters keyboard "menu mode" (SC_KEYMENU) whenever Alt alone is
-            // pressed and released with no other key in between — this is what makes
-            // the foreground app (editors, terminals, Claude Code) act as if a Tab or
-            // menu-navigation key fired right as dictation starts, and later steals the
-            // paste keystroke. A single inert, injected Ctrl tap right as the real Alt
-            // goes down is enough to break that "lone Alt" sequence for Windows, without
-            // holding any modifier down for the whole recording (which would otherwise
-            // change the meaning of scroll/click while dictating). It never reaches our
-            // own hotkey logic (tagged HEX_INJECTED, filtered in `hook_proc`).
-            if !was_target_down && is_down {
-                inject_alt_menu_guard_tap();
+                return HookAction::Pass;
             }
             if is_down {
-                self.on_alt_down(time);
-            } else if !self.target_alt_down() {
-                self.on_alt_up(time);
+                if self.trigger_complete() && !self.extra_modifier_down() {
+                    self.on_trigger_down(time);
+                    if self.trigger == HotkeyTrigger::Alt && !was_alt_down {
+                        return HookAction::GuardAlt;
+                    }
+                }
+                return HookAction::Pass;
             }
-            return;
+
+            let should_mask = self.trigger == HotkeyTrigger::CtrlWin
+                && matches!(vk, VK_LWIN | VK_RWIN)
+                && self.mask_win_release
+                && !self.win_down();
+            if should_mask {
+                self.mask_win_release = false;
+            }
+            if !self.trigger_complete() {
+                self.on_trigger_up(time);
+            }
+            if !self.trigger_any_down() {
+                self.suppressed_until_release = false;
+            }
+            return if should_mask {
+                HookAction::MaskRelease
+            } else {
+                HookAction::Pass
+            };
         }
 
         // Escape cancels an active recording (especially when locked/toggled).
         if vk == VK_ESCAPE && is_down && self.state != CaptureState::Idle {
             self.state = CaptureState::Idle;
-            self.suppressed_until_release = self.target_alt_down();
+            self.suppressed_until_release = self.trigger_any_down();
+            self.mask_win_release = false;
             self.emit(HotkeyEvent::Cancel);
-            return;
+            return HookAction::Pass;
         }
 
-        // Any other key pressed while Alt is held down turns the press into a chord (e.g. Alt+Tab).
+        // Any other key (or unconfigured modifier) while holding turns it into another app's chord.
         if is_down && matches!(self.state, CaptureState::Held { .. }) {
             self.abort_chord();
         }
+        HookAction::Pass
     }
 
     fn abort_chord(&mut self) {
         self.state = CaptureState::Idle;
         self.suppressed_until_release = true;
+        self.mask_win_release = false;
         self.emit(HotkeyEvent::Cancel);
     }
 
-    fn on_alt_down(&mut self, time: u32) {
+    fn on_trigger_down(&mut self, time: u32) {
         if self.suppressed_until_release {
             return;
         }
-        // Ignore auto-repeat while already holding Alt.
+        // Ignore auto-repeat while already holding the trigger.
         if matches!(self.state, CaptureState::Held { .. }) {
             return;
         }
-        match self.mode {
+        let emitted = match self.mode {
             HotkeyMode::Hold => {
                 if self.state == CaptureState::Idle {
                     self.state = CaptureState::Held { pressed_at: time };
                     self.emit(HotkeyEvent::Start);
+                    true
+                } else {
+                    false
                 }
             }
             HotkeyMode::Toggle => {
@@ -441,20 +547,25 @@ impl HookState {
                     self.state = CaptureState::Locked;
                     self.suppressed_until_release = true;
                     self.emit(HotkeyEvent::Start);
+                    true
                 } else if self.state == CaptureState::Locked {
                     self.state = CaptureState::Idle;
                     self.suppressed_until_release = true;
                     self.emit(HotkeyEvent::Stop);
+                    true
+                } else {
+                    false
                 }
             }
             HotkeyMode::HoldOrDoubleTap => match self.state {
                 CaptureState::Idle => {
                     self.state = CaptureState::Held { pressed_at: time };
                     self.emit(HotkeyEvent::Start);
+                    true
                 }
                 CaptureState::FirstTapReleased { released_at } => {
                     if time.saturating_sub(released_at) <= DOUBLE_TAP_WINDOW_MS {
-                        // Second tap locks hands-free mode!
+                        // Second tap locks hands-free mode.
                         self.state = CaptureState::Locked;
                         self.suppressed_until_release = true;
                         self.emit(HotkeyEvent::Start);
@@ -462,21 +573,25 @@ impl HookState {
                         self.state = CaptureState::Held { pressed_at: time };
                         self.emit(HotkeyEvent::Start);
                     }
+                    true
                 }
                 CaptureState::Locked => {
-                    // Pressing Alt while locked stops hands-free recording.
+                    // Pressing the trigger while locked stops hands-free recording.
                     self.state = CaptureState::Idle;
                     self.suppressed_until_release = true;
                     self.emit(HotkeyEvent::Stop);
+                    true
                 }
-                CaptureState::Held { .. } => {}
+                CaptureState::Held { .. } => false,
             },
+        };
+        if emitted && self.trigger == HotkeyTrigger::CtrlWin {
+            self.mask_win_release = true;
         }
     }
 
-    fn on_alt_up(&mut self, time: u32) {
+    fn on_trigger_up(&mut self, time: u32) {
         if self.suppressed_until_release {
-            self.suppressed_until_release = false;
             return;
         }
         if let CaptureState::Held { pressed_at } = self.state {
@@ -506,45 +621,34 @@ impl HookState {
         {
             self.state = CaptureState::Idle;
         }
-        // Recover if Alt key-up was lost (e.g. UAC / Win+L).
-        let phys_left = unsafe { GetAsyncKeyState(i32::from(VK_LMENU)) } < 0;
-        let phys_right = unsafe { GetAsyncKeyState(i32::from(VK_RMENU)) } < 0;
-        if self.left_alt_down && !phys_left {
-            self.left_alt_down = false;
-            if !self.target_alt_down() {
-                self.on_alt_up(now);
+        // Recover if any modifier key-up was lost (e.g. UAC / Win+L).
+        let checks = [
+            (VK_LMENU, self.left_alt_down),
+            (VK_RMENU, self.right_alt_down),
+            (VK_LCONTROL, self.left_ctrl_down),
+            (VK_RCONTROL, self.right_ctrl_down),
+            (VK_LWIN, self.left_win_down),
+            (VK_RWIN, self.right_win_down),
+            (VK_LSHIFT, self.left_shift_down),
+            (VK_RSHIFT, self.right_shift_down),
+        ];
+        let mut released_trigger = false;
+        for (vk, was_down) in checks {
+            if was_down && unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0 {
+                self.update_modifier(vk, false, now);
+                if self.is_trigger_vk(vk) {
+                    released_trigger = true;
+                }
             }
         }
-        if self.right_alt_down && !phys_right {
-            self.right_alt_down = false;
-            if !self.target_alt_down() {
-                self.on_alt_up(now);
-            }
+        if released_trigger && !self.trigger_complete() {
+            self.on_trigger_up(now);
         }
-        let _ = (VK_MENU, VK_LWIN, VK_RWIN);
-    }
-}
-
-/// Sends a synthetic, HEX_INJECTED-tagged Ctrl key edge paired with each real Alt
-/// edge. See the call site in `on_key` for why this exists.
-/// Sends a single, inert, HEX_INJECTED-tagged Ctrl tap (down then up) right as
-/// the real Alt edge begins. See the call site in `on_key` for why this exists.
-fn inject_alt_menu_guard_tap() {
-    let input = |flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_CONTROL,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: HEX_INJECTED,
-            },
-        },
-    };
-    let inputs = [input(0), input(KEYEVENTF_KEYUP)];
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        if !self.trigger_any_down() {
+            self.suppressed_until_release = false;
+            self.mask_win_release = false;
+        }
+        let _ = (VK_MENU, VK_SHIFT);
     }
 }
 
@@ -554,19 +658,9 @@ fn state_lock() -> &'static std::sync::Mutex<Option<HookState>> {
     HOOK_STATE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn install_hook_state(tx: SyncSender<HotkeyEvent>, side: AltSide, mode: HotkeyMode) {
+fn install_hook_state(tx: SyncSender<HotkeyEvent>, config: &HotkeyConfig) {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(HookState {
-        tx,
-        side,
-        mode,
-        left_alt_down: false,
-        right_alt_down: false,
-        left_ctrl_down: false,
-        left_ctrl_down_at: 0,
-        state: CaptureState::Idle,
-        suppressed_until_release: false,
-    });
+    *guard = Some(HookState::new(tx, config));
 }
 
 fn clear_hook_state() {
@@ -574,12 +668,13 @@ fn clear_hook_state() {
     *guard = None;
 }
 
-fn with_state(f: impl FnOnce(&mut HookState)) {
+fn with_state<R>(f: impl FnOnce(&mut HookState) -> R) -> Option<R> {
     if let Ok(mut guard) = state_lock().try_lock()
         && let Some(st) = guard.as_mut()
     {
-        f(st);
+        return Some(f(st));
     }
+    None
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -600,9 +695,199 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 } else {
                     info.time
                 };
-                with_state(|st| st.on_key(vk, is_down, time));
+                match with_state(|st| st.on_key(vk, is_down, time)) {
+                    Some(HookAction::MaskRelease) if replay_masked_release(info) => return 1,
+                    Some(HookAction::GuardAlt) => inject_alt_menu_guard_tap(),
+                    _ => {}
+                }
             }
         }
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Prevent a lone Alt from entering menu mode after releasing the hook state lock.
+fn inject_alt_menu_guard_tap() {
+    let input = |flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_CONTROL,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: HEX_INJECTED,
+            },
+        },
+    };
+    let inputs = [input(0), input(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+/// Taps an unassigned mask key before replaying a `Win` key-up so Windows sees
+/// a chord instead of a lone `Win` tap and keeps the Start menu closed.
+fn replay_masked_release(release: &KBDLLHOOKSTRUCT) -> bool {
+    let extended = if (release.flags & LLKHF_EXTENDED) != 0 {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
+    };
+    let input = |vk: u16, scan: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: HEX_INJECTED,
+            },
+        },
+    };
+    let inputs = [
+        input(MASK_KEY, 0, 0),
+        input(MASK_KEY, 0, KEYEVENTF_KEYUP),
+        input(
+            release.vkCode as u16,
+            release.scanCode as u16,
+            KEYEVENTF_KEYUP | extended,
+        ),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    sent as usize == inputs.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl_win_state(mode: HotkeyMode) -> (HookState, Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cfg = HotkeyConfig {
+            trigger: HotkeyTrigger::CtrlWin,
+            alt: AltSide::Left,
+            mode,
+        };
+        (HookState::new(tx, &cfg), rx)
+    }
+
+    fn drain(rx: &Receiver<HotkeyEvent>) -> Vec<HotkeyEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn ctrl_win_hold_and_release_either_order_masks_win_release() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+        // Press Ctrl then Win
+        assert_eq!(st.on_key(VK_LCONTROL, true, 100), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 110), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start]);
+
+        // Release Win first -> Stop + MaskRelease
+        assert_eq!(st.on_key(VK_LWIN, false, 600), HookAction::MaskRelease);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 620), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Stop]);
+
+        // Reverse order: Win then Ctrl, release Ctrl first then Win
+        assert_eq!(st.on_key(VK_RWIN, true, 1200), HookAction::Pass);
+        assert_eq!(st.on_key(VK_RCONTROL, true, 1210), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start]);
+
+        assert_eq!(st.on_key(VK_RCONTROL, false, 1800), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Stop]);
+        assert_eq!(st.on_key(VK_RWIN, false, 1820), HookAction::MaskRelease);
+        assert!(drain(&rx).is_empty());
+    }
+
+    #[test]
+    fn ctrl_win_double_tap_locks_and_next_press_stops() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+        // Tap 1 (120 ms)
+        assert_eq!(st.on_key(VK_LCONTROL, true, 100), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 110), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, false, 230), HookAction::MaskRelease);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 240), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start, HotkeyEvent::Stop]);
+
+        // Tap 2 within 340 ms locks; auto-repeat ignored; releasing does not stop
+        assert_eq!(st.on_key(VK_LCONTROL, true, 350), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 360), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 390), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, false, 450), HookAction::MaskRelease);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 460), HookAction::Pass);
+        assert_eq!(st.state, CaptureState::Locked);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start]);
+
+        // Next Ctrl + Win press stops; releasing masks Win
+        assert_eq!(st.on_key(VK_LCONTROL, true, 900), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 910), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, false, 990), HookAction::MaskRelease);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 1000), HookAction::Pass);
+        assert_eq!(st.state, CaptureState::Idle);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Stop]);
+    }
+
+    #[test]
+    fn ctrl_win_third_key_cancels_without_masking() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+        assert_eq!(st.on_key(VK_LCONTROL, true, 100), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 110), HookAction::Pass);
+        // Pressing 'D' turns Ctrl+Win into Win+Ctrl+D chord -> Cancel
+        assert_eq!(st.on_key(0x44, true, 150), HookAction::Pass);
+        assert_eq!(st.on_key(0x44, false, 170), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, false, 200), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 210), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start, HotkeyEvent::Cancel]);
+
+        // Next press recovers cleanly
+        assert_eq!(st.on_key(VK_LCONTROL, true, 700), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 710), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start]);
+    }
+
+    #[test]
+    fn ctrl_win_ignores_when_shift_or_alt_held() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+        assert_eq!(st.on_key(VK_LSHIFT, true, 100), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LCONTROL, true, 110), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 120), HookAction::Pass);
+        assert!(drain(&rx).is_empty());
+
+        assert_eq!(st.on_key(VK_LWIN, false, 200), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LCONTROL, false, 210), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LSHIFT, false, 220), HookAction::Pass);
+
+        assert_eq!(st.on_key(VK_LMENU, true, 300), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LCONTROL, true, 310), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LWIN, true, 320), HookAction::Pass);
+        assert!(drain(&rx).is_empty());
+    }
+
+    #[test]
+    fn alt_mode_hold_and_chord_cancel_still_works() {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cfg = HotkeyConfig {
+            trigger: HotkeyTrigger::Alt,
+            alt: AltSide::Left,
+            mode: HotkeyMode::Hold,
+        };
+        let mut st = HookState::new(tx, &cfg);
+        assert_eq!(st.on_key(VK_LMENU, true, 100), HookAction::GuardAlt);
+        assert_eq!(st.on_key(VK_LMENU, false, 500), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start, HotkeyEvent::Stop]);
+
+        // Alt+Tab cancels
+        assert_eq!(st.on_key(VK_LMENU, true, 700), HookAction::GuardAlt);
+        assert_eq!(st.on_key(0x09, true, 720), HookAction::Pass);
+        assert_eq!(st.on_key(VK_LMENU, false, 780), HookAction::Pass);
+        assert_eq!(drain(&rx), vec![HotkeyEvent::Start, HotkeyEvent::Cancel]);
+    }
 }

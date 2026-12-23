@@ -6,7 +6,18 @@ use serde::{Deserialize, Serialize};
 use crate::cloud;
 use crate::proxy::ProxyConfig;
 
-/// Hotkey side for the Alt key.
+/// Which key or modifier chord activates dictation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyTrigger {
+    /// Hold or tap Ctrl + Win (either side).
+    #[default]
+    CtrlWin,
+    /// Hold or tap Alt (side selected by `hotkey.alt`).
+    Alt,
+}
+
+/// Hotkey side for the Alt key when `hotkey.trigger` is `"alt"`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AltSide {
@@ -56,6 +67,7 @@ pub enum HudPosition {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
+    pub trigger: HotkeyTrigger,
     pub alt: AltSide,
     pub mode: HotkeyMode,
 }
@@ -63,6 +75,7 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            trigger: HotkeyTrigger::CtrlWin,
             alt: AltSide::Left,
             mode: HotkeyMode::HoldOrDoubleTap,
         }

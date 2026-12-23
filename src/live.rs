@@ -89,9 +89,8 @@ impl LiveSession {
 
     pub fn cancel(mut self) {
         let _ = self.tx.send(LiveCmd::Cancel);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Never block the hotkey thread on a slow network handshake.
+        drop(self.worker.take());
     }
 }
 
@@ -379,15 +378,20 @@ fn connect_with_key(
         .ws_url
         .into_client_request()
         .map_err(|e| (format!("Invalid Live WebSocket URL: {e}"), Duration::ZERO))?;
-    let header_val = HeaderValue::from_str(target.api_key)
-        .map_err(|_| ("Invalid API key header".to_string(), Duration::from_secs(300)))?;
+    let header_val = HeaderValue::from_str(target.api_key).map_err(|_| {
+        (
+            "Invalid API key header".to_string(),
+            Duration::from_secs(300),
+        )
+    })?;
     req.headers_mut().insert("x-goog-api-key", header_val);
 
     let tcp = proxy::connect_tcp_for_ws(target.ws_url, target.host, target.port, target.proxy)
-        // Not a key-specific failure (proxy/network issue affects every key equally);
-        // cooling the key here would also poison the REST fallback's shared key pool.
+        // Proxy outages must not cool keys shared with the REST fallback.
         .map_err(|e| (e, Duration::ZERO))?;
 
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
     let (mut ws, _) = client_tls_with_config(req, tcp, None, None).map_err(|err| match err {
         HandshakeError::Failure(WsError::Http(resp)) => {
             let status = resp.status().as_u16();
@@ -397,7 +401,10 @@ fn connect_with_key(
                 500..=599 => Duration::from_secs(15),
                 _ => Duration::ZERO,
             };
-            (format!("Live API handshake rejected (HTTP {status})"), cooldown)
+            (
+                format!("Live API handshake rejected (HTTP {status})"),
+                cooldown,
+            )
         }
         HandshakeError::Failure(other) => (
             format!("Live WebSocket connection failed: {other}"),
@@ -487,9 +494,8 @@ fn run_session(
             return Err("Dictation was cancelled".into());
         }
         let Some(key_idx) = cloud::take_key(profile, &tried) else {
-            return Err(last_err.unwrap_or_else(|| {
-                "All API keys are cooling down; try again shortly".into()
-            }));
+            return Err(last_err
+                .unwrap_or_else(|| "All API keys are cooling down; try again shortly".into()));
         };
         tried.push(key_idx);
         let target = ConnectTarget {
@@ -520,17 +526,22 @@ fn run_session(
                     cloud::cool_key(profile, key_idx, cooldown);
                 }
                 tracing::warn!(%err, key_idx, "Gemini Live connect attempt failed");
+                if crate::gap::enabled() && live_cfg.fallback_to_rest {
+                    return Err(err);
+                }
                 last_err = Some(err);
             }
         }
     }
 
-    let (mut ws, mut state) = connected.ok_or_else(|| {
-        last_err.unwrap_or_else(|| "Could not connect to Gemini Live API".into())
-    })?;
+    let (mut ws, mut state) = connected
+        .ok_or_else(|| last_err.unwrap_or_else(|| "Could not connect to Gemini Live API".into()))?;
 
     // Begin Manual VAD activity turn now that setupComplete arrived.
-    send_json(&mut ws, &json!({ "realtimeInput": { "activityStart": {} } }))?;
+    send_json(
+        &mut ws,
+        &json!({ "realtimeInput": { "activityStart": {} } }),
+    )?;
 
     // Stream buffered + live chunks until Finish or Cancel.
     while !finished {
@@ -576,7 +587,9 @@ fn run_session(
         }
         if Instant::now() >= finish_deadline {
             if state.has_final || !state.interim_text.is_empty() {
-                tracing::warn!("Gemini Live finish timed out waiting for turnComplete; using received transcript");
+                tracing::warn!(
+                    "Gemini Live finish timed out waiting for turnComplete; using received transcript"
+                );
                 break;
             }
             let _ = ws.close(None);
@@ -632,7 +645,10 @@ mod tests {
         }
         assert_eq!(rx.try_recv().unwrap(), "سلام");
         assert_eq!(rx.try_recv().unwrap(), "سلام خوبی");
-        assert!(rx.try_recv().is_err(), "a repeated interim line is not re-sent");
+        assert!(
+            rx.try_recv().is_err(),
+            "a repeated interim line is not re-sent"
+        );
     }
 
     #[test]

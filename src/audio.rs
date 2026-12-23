@@ -77,7 +77,17 @@ pub struct ActiveCapture {
 
 pub fn open_microphone(preferred: Option<&str>) -> Result<ActiveCapture> {
     let host = cpal::default_host();
-    let device = resolve_input_device(&host, preferred)?;
+    let generation = INPUT_ROUTE_GEN.load(Ordering::Acquire);
+    let cached = DEVICE.lock().ok().and_then(|entry| {
+        entry
+            .as_ref()
+            .filter(|(g, name, _)| *g == generation && name.as_deref() == preferred)
+            .map(|(_, _, d)| d.clone())
+    });
+    let device = match cached {
+        Some(d) => d,
+        None => resolve_input_device(&host, preferred)?,
+    };
     let device_name = device
         .description()
         .map(|d| d.name().to_owned())
@@ -111,7 +121,10 @@ fn resolve_input_device(host: &cpal::Host, preferred: Option<&str>) -> Result<De
                 }
             }
         }
-        tracing::warn!(preferred = name, "configured microphone not found; falling back to default");
+        tracing::warn!(
+            preferred = name,
+            "configured microphone not found; falling back to default"
+        );
     }
     if let Some(dev) = default_endpoint::default_input(host) {
         return Ok(dev);
@@ -134,7 +147,22 @@ fn open_cpal_stream(device: &Device, device_name: &str) -> Result<ActiveCapture>
     let (tx, chunks) = mpsc::channel();
     let (err_tx, errors) = mpsc::sync_channel(1);
 
+    let mut window = std::time::Instant::now();
+    let mut glitches = 0u32;
     let err_fn = move |err: cpal::Error| {
+        // CPAL reports transient discontinuities while the stream continues.
+        // Escalate a sustained run of overruns or any device/driver failure.
+        if err.kind() == cpal::ErrorKind::Xrun {
+            let now = std::time::Instant::now();
+            if now.duration_since(window) > Duration::from_secs(1) {
+                window = now;
+                glitches = 0;
+            }
+            glitches += 1;
+            if glitches < 5 {
+                return;
+            }
+        }
         let _ = err_tx.try_send(err.to_string());
     };
 
@@ -199,9 +227,7 @@ fn mix_to_mono_i16(data: &[i16], channels: usize) -> Vec<f32> {
         return data.iter().map(|&s| f32::from(s) / 32_768.0).collect();
     }
     data.chunks_exact(channels)
-        .map(|frame| {
-            frame.iter().map(|&s| f32::from(s) / 32_768.0).sum::<f32>() / channels as f32
-        })
+        .map(|frame| frame.iter().map(|&s| f32::from(s) / 32_768.0).sum::<f32>() / channels as f32)
         .collect()
 }
 
@@ -336,4 +362,20 @@ pub fn should_discard(samples: &[f32]) -> bool {
         20.0 * loudest_rms.log10()
     };
     dbfs < SILENCE_THRESHOLD_DBFS
+}
+
+// Cache only the matching endpoint, never a live capture stream.
+static DEVICE: std::sync::Mutex<Option<(u64, Option<String>, Device)>> =
+    std::sync::Mutex::new(None);
+pub fn warm_device(preferred: Option<String>) {
+    let _ = std::thread::Builder::new()
+        .name("hex-device-lookup".into())
+        .spawn(move || {
+            let generation = INPUT_ROUTE_GEN.load(Ordering::Acquire);
+            if let Ok(d) = resolve_input_device(&cpal::default_host(), preferred.as_deref()) {
+                if let Ok(mut cache) = DEVICE.lock() {
+                    *cache = Some((generation, preferred, d));
+                }
+            }
+        });
 }

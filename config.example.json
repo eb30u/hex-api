@@ -1,5 +1,6 @@
 {
   "hotkey": {
+    "trigger": "ctrl_win",
     "alt": "left",
     "mode": "hold_or_double_tap"
   },

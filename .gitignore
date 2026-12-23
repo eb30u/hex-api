@@ -16,3 +16,13 @@ _archive/
 Thumbs.db
 desktop.ini
 *.swp
+
+# User-bound credentials, environment overrides and local builds
+*.dpapi
+.env
+.env.*
+*.exe
+*.pfx
+*.pem
+*.key
+config.local*.json

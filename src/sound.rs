@@ -38,7 +38,7 @@ static THEME: AtomicU8 = AtomicU8::new(SoundTheme::Thock as u8);
 pub const DEFAULT_VOLUME: f32 = 0.5;
 static VOLUME: AtomicU32 = AtomicU32::new(DEFAULT_VOLUME.to_bits());
 
-const IDLE_RELEASE_GRACE: Duration = Duration::from_secs(5 * 60);
+const IDLE_RELEASE_GRACE: Duration = Duration::from_secs(45);
 const OPEN_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 pub const CHORD_GRACE: Duration = Duration::from_millis(40);
 const RETRACT_FADE: Duration = Duration::from_millis(20);
@@ -102,7 +102,7 @@ pub fn preload() -> Result<()> {
     let spawned = thread::Builder::new()
         .name("hex-sound".into())
         .spawn(move || {
-            let sounds = match Sounds::load() {
+            let mut sounds = match Sounds::load() {
                 Ok(sounds) => sounds,
                 Err(error) => {
                     let _ = ready_sender.send(Err(error));
@@ -237,24 +237,28 @@ impl SetSounds {
 }
 
 struct Sounds {
-    sets: Vec<SetSounds>,
+    theme: SoundTheme,
+    active: SetSounds,
 }
 
 impl Sounds {
     fn load() -> Result<Self> {
+        let theme = current_theme();
         Ok(Self {
-            sets: BUNDLED_SETS
-                .iter()
-                .map(SetSounds::load)
-                .collect::<Result<_>>()?,
+            theme,
+            active: SetSounds::load(&BUNDLED_SETS[theme as usize])?,
         })
     }
-
-    fn set(&self, theme: SoundTheme) -> &SetSounds {
-        &self.sets[theme as usize]
+    fn set(&mut self, theme: SoundTheme) -> &SetSounds {
+        if self.theme as usize != theme as usize {
+            if let Ok(next) = SetSounds::load(&BUNDLED_SETS[theme as usize]) {
+                self.theme = theme;
+                self.active = next;
+            }
+        }
+        &self.active
     }
-
-    fn get(&self, theme: SoundTheme, tone: Tone) -> Option<&SamplesBuffer> {
+    fn get(&mut self, theme: SoundTheme, tone: Tone) -> Option<&SamplesBuffer> {
         let s = self.set(theme);
         Some(match tone {
             Tone::DictationStart => &s.start,

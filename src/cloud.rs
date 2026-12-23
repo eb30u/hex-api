@@ -283,7 +283,16 @@ pub fn transcribe(
         return Err("Dictation was cancelled".into());
     }
     let payload = build_payload(profile, samples)?;
-    let deadline = Instant::now() + BUDGET;
+    let gap = profile.endpoint == crate::gap::BASE && profile.model == crate::gap::MODEL;
+    let budget = if gap {
+        Duration::from_secs(12 + samples.len() as u64 / 160_000)
+    } else if profile.provider == Provider::Gemini && crate::gap::enabled() {
+        // Keep the last-resort HTTP retry bounded when both services are impaired.
+        Duration::from_secs(5 + samples.len() as u64 / 160_000)
+    } else {
+        BUDGET
+    };
+    let deadline = Instant::now() + budget;
     let mut tried = Vec::new();
     let mut last_error = None;
 
@@ -447,6 +456,8 @@ fn exchange(
         cooldown: Duration::from_secs(15),
     })?;
     let status = response.status().as_u16();
+    #[cfg(test)]
+    println!("Transcription HTTP status: {status}");
     if !(200..300).contains(&status) {
         let retry_after = response
             .headers()
@@ -598,7 +609,10 @@ mod tests {
             }]
         }"#
         .as_bytes();
-        assert_eq!(parse_response(Provider::Gemini, payload).unwrap(), "سلام دنیا");
+        assert_eq!(
+            parse_response(Provider::Gemini, payload).unwrap(),
+            "سلام دنیا"
+        );
     }
 
     #[test]

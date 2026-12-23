@@ -17,7 +17,6 @@ use crate::win::paste::{CaptureWindow, WindowsPaster};
 
 const MAX_RECORDING_SAMPLES: usize = 16_000 * 60 * 5;
 const POST_RELEASE_TAIL: Duration = Duration::from_millis(60);
-const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LIVE_START_GRACE: Duration = Duration::from_millis(45);
 
@@ -129,25 +128,32 @@ pub fn run(
     live_text: LiveTextSender,
     shutdown: &'static AtomicBool,
 ) {
-    sound::configure(config.sound.enabled, config.sound.theme, config.sound.volume);
-    if let Err(err) = sound::preload() {
-        tracing::warn!(%err, "failed to preload feedback sounds");
-    }
+    sound::configure(
+        config.sound.enabled,
+        config.sound.theme,
+        config.sound.volume,
+    );
+    let _ = thread::Builder::new().name("audio-init".into()).spawn(|| {
+        if let Err(err) = sound::preload() {
+            tracing::warn!(%err, "failed to preload feedback sounds");
+        }
+    });
     audio::init_endpoint_watcher();
 
     if let Err(err) = config.active_profile() {
         tracing::warn!(%err, "no active API speech profile configured yet; edit config.json");
     }
 
-    let mut monitor = match HotkeyMonitor::start(config.hotkey.alt, config.hotkey.mode) {
+    let mut monitor = match HotkeyMonitor::start(&config.hotkey) {
         Ok(m) => m,
         Err(err) => {
-            tracing::error!(%err, "failed to install Windows Alt hotkey hook");
+            tracing::error!(%err, "failed to install Windows hotkey hook");
             return;
         }
     };
 
     tracing::info!(
+        trigger = ?config.hotkey.trigger,
         alt = ?config.hotkey.alt,
         mode = ?config.hotkey.mode,
         sound_theme = ?config.sound.theme,
@@ -161,30 +167,29 @@ pub fn run(
     );
 
     let config_path = Config::resolve_path();
-    let mut config_mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+    let mut config_mtime = std::fs::metadata(&config_path)
+        .and_then(|m| m.modified())
+        .ok();
     let mut last_config_check = Instant::now();
 
+    audio::warm_device(config.audio.device.clone());
     let mut recording: Option<RecordingSession> = None;
     let mut next_job_id: u64 = 1;
-    let mut last_watch = Instant::now();
     let cancel = CancelToken::default();
     // Each Live session publishes its interim lines here; the runtime hands them
     // to the live-text plate, so the words appear while the user still speaks.
-    let (interim_tx, interim_rx) = mpsc::channel::<String>();
+    let mut interim_rx = mpsc::channel::<String>().1;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(words) = interim_rx.try_recv() {
             live_text.show(&words);
         }
 
-        if last_watch.elapsed() >= WATCH_POLL_INTERVAL {
-            hud.poll_watch();
-            last_watch = Instant::now();
-        }
-
         if recording.is_none() && last_config_check.elapsed() >= CONFIG_POLL_INTERVAL {
             last_config_check = Instant::now();
-            let new_mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+            let new_mtime = std::fs::metadata(&config_path)
+                .and_then(|m| m.modified())
+                .ok();
             if new_mtime != config_mtime {
                 config_mtime = new_mtime;
                 match Config::load() {
@@ -195,19 +200,19 @@ pub fn run(
                             reloaded.sound.volume,
                         );
                         hud.set_position(reloaded.hud.position);
-                        live_text.set_position(reloaded.hud.position);
+
                         if reloaded.hotkey != config.hotkey {
                             drop(monitor);
-                            monitor = match HotkeyMonitor::start(
-                                reloaded.hotkey.alt,
-                                reloaded.hotkey.mode,
-                            ) {
+                            monitor = match HotkeyMonitor::start(&reloaded.hotkey) {
                                 Ok(m) => m,
                                 Err(err) => {
-                                    tracing::error!(%err, "failed to reload Alt hotkey hook");
+                                    tracing::error!(%err, "failed to reload hotkey hook");
                                     return;
                                 }
                             };
+                        }
+                        if config.audio.device != reloaded.audio.device {
+                            audio::warm_device(reloaded.audio.device.clone());
                         }
                         config = reloaded;
                         tracing::info!("reloaded config.json");
@@ -226,9 +231,9 @@ pub fn run(
                 if let Some(failed) = recording.take() {
                     failed.cancel();
                 }
-                live_text.end();
                 sound::retract_start();
                 sound::play(Tone::Error);
+                live_text.end();
                 hud.send(HudEvent::Failed);
                 continue;
             }
@@ -237,7 +242,7 @@ pub fn run(
         let wait = if recording.is_some() {
             Duration::from_millis(10)
         } else {
-            Duration::from_millis(40)
+            Duration::from_millis(500)
         };
 
         let event = match monitor.receiver().recv_timeout(wait) {
@@ -252,7 +257,14 @@ pub fn run(
             {
                 tracing::info!("reached 5-minute API recording limit; submitting automatically");
                 let session = recording.take().unwrap();
-                submit_recording(session, &config, &hud, &live_text, &mut next_job_id, &cancel);
+                submit_recording(
+                    session,
+                    &config,
+                    &hud,
+                    &live_text,
+                    &mut next_job_id,
+                    &cancel,
+                );
                 live_text.end();
             }
             continue;
@@ -267,23 +279,20 @@ pub fn run(
                 let return_to = CaptureWindow::read();
                 // Drop any interim line a previous dictation left in flight, then
                 // start the plate empty so it only ever shows this recording.
-                while interim_rx.try_recv().is_ok() {}
+                let (interim_tx, next_rx) = mpsc::channel();
+                interim_rx = next_rx;
                 live_text.begin();
                 sound::play_provisional_start();
-                match start_recording(
-                    config.audio.device.as_deref(),
-                    return_to,
-                    interim_tx.clone(),
-                ) {
+                match start_recording(config.audio.device.as_deref(), return_to, interim_tx) {
                     Ok(session) => {
                         hud.send(HudEvent::Started);
                         recording = Some(session);
                     }
                     Err(err) => {
                         tracing::error!(%err, "failed to open microphone");
-                        live_text.end();
                         sound::retract_start();
                         sound::play(Tone::Error);
+                        live_text.end();
                         hud.send(HudEvent::Failed);
                     }
                 }
@@ -327,7 +336,12 @@ fn start_recording(
     return_to: Option<CaptureWindow>,
     interim_out: mpsc::Sender<String>,
 ) -> Result<RecordingSession, String> {
+    let at = Instant::now();
     let capture = audio::open_microphone(preferred_device).map_err(|e| format!("{e:#}"))?;
+    tracing::info!(
+        elapsed_ms = at.elapsed().as_millis() as u64,
+        "microphone ready"
+    );
     let resampler = StreamingResampler::new(capture.sample_rate).map_err(|e| format!("{e:#}"))?;
     tracing::debug!(
         device = %capture.device_name,
@@ -375,6 +389,7 @@ fn submit_recording(
                 live.cancel();
             }
             sound::play(Tone::Error);
+            live_text.end();
             hud.send(HudEvent::Failed);
             return;
         }
@@ -396,31 +411,75 @@ fn submit_recording(
         .name(format!("hex-stt-{job_id}"))
         .spawn(move || {
             let started = Instant::now();
-            let outcome = match live {
-                Some(live_session) => match live_session.finish() {
-                    Ok(text) => {
-                        tracing::info!(
-                            job_id,
-                            audio_ms,
-                            finish_ms = started.elapsed().as_millis(),
-                            chars = text.chars().count(),
-                            "Gemini Live transcription succeeded"
-                        );
+            let was_live = live.is_some();
+            let enabled =
+                profile.provider == Provider::Gemini && fallback_to_rest && crate::gap::enabled();
+            let samples = std::sync::Arc::new(samples);
+            let primary = {
+                let p = profile.clone();
+                let proxy = proxy_cfg.clone();
+                let token = cancel.clone();
+                let audio = samples.clone();
+                move || match live {
+                    Some(session) => {
+                        let text = session.finish()?;
+                        if !text.trim().is_empty() {
+                            tracing::info!(
+                                job_id,
+                                audio_ms,
+                                finish_ms = started.elapsed().as_millis(),
+                                chars = text.chars().count(),
+                                "Gemini Live transcription succeeded"
+                            );
+                        }
                         Ok(text)
                     }
-                    Err(live_err) if fallback_to_rest && !cancel.is_cancelled() => {
-                        tracing::warn!(
-                            job_id,
-                            %live_err,
-                            "Gemini Live failed; falling back to REST generateContent"
-                        );
-                        cloud::transcribe(&profile, &samples, &proxy_cfg, &cancel)
-                    }
-                    Err(live_err) => Err(live_err),
-                },
-                None => cloud::transcribe(&profile, &samples, &proxy_cfg, &cancel),
+                    None => cloud::transcribe(&p, &audio, &proxy, &token),
+                }
             };
-
+            let outcome = if enabled {
+                let proxy = proxy_cfg.clone();
+                let token = cancel.clone();
+                let audio = samples.clone();
+                let lang = profile.language.clone();
+                let backup = move || {
+                    let p = crate::gap::profile(&lang)?;
+                    let t = Instant::now();
+                    let result = cloud::transcribe(&p, &audio, &proxy, &token);
+                    tracing::info!(
+                        job_id,
+                        elapsed_ms = t.elapsed().as_millis(),
+                        success = result.is_ok(),
+                        "GapGPT Whisper request finished"
+                    );
+                    result
+                };
+                crate::gap::choose(
+                    primary,
+                    backup,
+                    &cancel,
+                    crate::gap::SWITCH,
+                    Duration::from_secs(13 + audio_ms / 10_000),
+                )
+            } else {
+                primary()
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let outcome = match outcome {
+                Err(_) if was_live && fallback_to_rest => {
+                    tracing::warn!(
+                        job_id,
+                        "No transcript available; trying original Gemini REST fallback"
+                    );
+                    cloud::transcribe(&profile, &samples, &proxy_cfg, &cancel)
+                }
+                other => other,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
             match outcome {
                 Ok(text) => {
                     tracing::info!(
