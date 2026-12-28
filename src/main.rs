@@ -6,6 +6,8 @@ mod config;
 mod gap;
 mod hud;
 mod live;
+mod local;
+mod picker;
 mod proxy;
 mod runtime;
 mod sound;

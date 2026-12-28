@@ -19,8 +19,9 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, HC_ACTION, HHOOK,
@@ -56,6 +57,7 @@ static REARM_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotkeyEvent {
+    Select(crate::picker::Engine),
     /// Alt pressed; recording & provisional thock sound should start.
     Start,
     /// Alt released or toggled off; finish recording and transcribe.
@@ -314,15 +316,20 @@ fn session_last_input_ms() -> Option<u32> {
 enum CaptureState {
     Idle,
     /// Held while recording (may become a tap if released quickly).
-    Held { pressed_at: u32 },
+    Held {
+        pressed_at: u32,
+    },
     /// Waiting after first quick tap to see if a second tap locks hands-free.
-    FirstTapReleased { released_at: u32 },
+    FirstTapReleased {
+        released_at: u32,
+    },
     /// Hands-free locked (from double-tap or Toggle mode); next trigger press stops.
     Locked,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HookAction {
+    Consume,
     GuardAlt,
     Pass,
     /// Suppress a `Win` key-up and replay `[MASK_KEY down/up, win up]` so Start stays closed.
@@ -330,6 +337,8 @@ enum HookAction {
 }
 
 struct HookState {
+    picker: bool,
+    consumed: [bool; 3],
     tx: SyncSender<HotkeyEvent>,
     trigger: HotkeyTrigger,
     side: AltSide,
@@ -354,6 +363,8 @@ impl HookState {
     fn new(tx: SyncSender<HotkeyEvent>, config: &HotkeyConfig) -> Self {
         Self {
             tx,
+            picker: config.picker,
+            consumed: [false; 3],
             trigger: config.trigger,
             side: config.alt,
             mode: config.mode,
@@ -499,6 +510,24 @@ impl HookState {
             } else {
                 HookAction::Pass
             };
+        }
+
+        // Keep key repeat and the matching key-up out of the foreground application.
+        if self.picker && self.trigger == HotkeyTrigger::CtrlWin && (0x31..=0x33).contains(&vk) {
+            let i = (vk - 0x31) as usize;
+            if self.consumed[i] {
+                self.consumed[i] = is_down;
+                return HookAction::Consume;
+            }
+            if is_down
+                && self.trigger_complete()
+                && !self.extra_modifier_down()
+                && matches!(self.state, CaptureState::Held { .. })
+            {
+                self.consumed[i] = true;
+                self.emit(HotkeyEvent::Select(crate::picker::Engine::ALL[i]));
+                return HookAction::Consume;
+            }
         }
 
         // Escape cancels an active recording (especially when locked/toggled).
@@ -697,6 +726,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 };
                 match with_state(|st| st.on_key(vk, is_down, time)) {
                     Some(HookAction::MaskRelease) if replay_masked_release(info) => return 1,
+                    Some(HookAction::Consume) => return 1,
                     Some(HookAction::GuardAlt) => inject_alt_menu_guard_tap(),
                     _ => {}
                 }
@@ -722,7 +752,11 @@ fn inject_alt_menu_guard_tap() {
     };
     let inputs = [input(0), input(KEYEVENTF_KEYUP)];
     unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
     }
 }
 
@@ -773,6 +807,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(16);
         let cfg = HotkeyConfig {
             trigger: HotkeyTrigger::CtrlWin,
+            picker: false,
             alt: AltSide::Left,
             mode,
         };
@@ -781,6 +816,27 @@ mod tests {
 
     fn drain(rx: &Receiver<HotkeyEvent>) -> Vec<HotkeyEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn picker_shortcut_stays_in_recording() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::Hold);
+        st.picker = true;
+        st.on_key(VK_LCONTROL, true, 10);
+        st.on_key(VK_LWIN, true, 20);
+        for key in 0x31..=0x33 {
+            assert_eq!(st.on_key(key, true, 110), HookAction::Consume);
+            assert_eq!(st.on_key(key, true, 120), HookAction::Consume);
+            if key == 0x33 {
+                st.on_key(VK_LWIN, false, 510);
+            }
+            assert_eq!(st.on_key(key, false, 550), HookAction::Consume);
+        }
+        let mut events = vec![HotkeyEvent::Start];
+        events.extend(crate::picker::Engine::ALL.map(HotkeyEvent::Select));
+        events.push(HotkeyEvent::Stop);
+        assert_eq!(drain(&rx), events);
+        assert_eq!(st.on_key(0x31, true, 570), HookAction::Pass);
     }
 
     #[test]
@@ -875,6 +931,7 @@ mod tests {
     fn alt_mode_hold_and_chord_cancel_still_works() {
         let (tx, rx) = mpsc::sync_channel(16);
         let cfg = HotkeyConfig {
+            picker: false,
             trigger: HotkeyTrigger::Alt,
             alt: AltSide::Left,
             mode: HotkeyMode::Hold,

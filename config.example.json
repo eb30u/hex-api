@@ -1,4 +1,8 @@
 {
+  "tinyasr": {
+    "enabled": true,
+    "language": "auto"
+  },
   "hotkey": {
     "trigger": "ctrl_win",
     "alt": "left",
@@ -26,14 +30,15 @@
     "model": "gemini-3.5-transcribe-live",
     "mode": "smart",
     "custom_vocabulary": [],
-    "fallback_to_rest": true
+    "fallback_to_rest": true,
+    "language_codes": []
   },
   "proxy": {
     "mode": "auto",
     "url": null,
     "require": true
   },
-  "import_hex_settings": true,
+  "import_hex_settings": false,
   "cloud_stt": {
     "selected": null,
     "profiles": []

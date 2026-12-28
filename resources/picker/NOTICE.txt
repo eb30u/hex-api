@@ -1,0 +1,5 @@
+Marks used to identify the dictation services:
+GapGPT: https://gapgpt.app/icons/favicon-128x128.png
+Gemini: https://www.google.com/s2/favicons?domain=gemini.google.com&sz=128
+Telegram: https://telegram.org/img/t_logo.png
+The marks belong to their respective owners.

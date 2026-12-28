@@ -2,6 +2,7 @@
 //! No graphics adapter, shader pipeline or idle animation loop.
 pub mod dot_scope;
 pub mod indicator;
+mod selector;
 pub mod spring;
 use crate::config::HudPosition;
 pub use indicator::HudEvent;
@@ -24,6 +25,7 @@ pub mod live_text {
     pub type LiveTextSender = super::HudSender;
 }
 enum Action {
+    Picker(crate::picker::Picker),
     Event(HudEvent),
     Position(HudPosition),
     Text(String),
@@ -35,6 +37,9 @@ pub struct HudSender {
     hwnd: usize,
 }
 impl HudSender {
+    pub fn picker(&self, p: crate::picker::Picker) {
+        self.post(Action::Picker(p));
+    }
     fn post(&self, a: Action) {
         if self.tx.send(a).is_ok() {
             unsafe {
@@ -96,7 +101,7 @@ pub fn install(pos: HudPosition) -> color_eyre::Result<HudSender> {
                 let _ = ready.send(Err(std::io::Error::last_os_error()));
                 return;
             }
-            SetLayeredWindowAttributes(h, 0x00ff00ff, 248, LWA_COLORKEY | LWA_ALPHA);
+            SetLayeredWindowAttributes(h, 0x00ff00ff, 255, LWA_COLORKEY | LWA_ALPHA);
             let _ = ready.send(Ok(h as usize));
             render(h, rx, pos);
             DestroyWindow(h);
@@ -122,7 +127,11 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
         let mut priming = false;
         let mut start = None;
         let mut follow = Instant::now();
+        let mut selector = selector::Panel::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if selector.handle(&msg) {
+                continue;
+            }
             if msg.message != WM_APP && msg.message != WM_TIMER {
                 DispatchMessageW(&msg);
                 continue;
@@ -131,6 +140,10 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
             let mut redraw = msg.message == WM_TIMER;
             while let Ok(a) = rx.try_recv() {
                 match a {
+                    Action::Picker(p) => {
+                        selector.attach(p);
+                        redraw = true;
+                    }
                     Action::Event(e) => {
                         if !matches!(e, HudEvent::Meter { .. }) {
                             redraw = true;
@@ -167,6 +180,9 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
             }
             let frame = model.step(now, (now - last).as_secs_f32(), false);
             last = now;
+            if !open || !model.active() || pos == HudPosition::Hidden {
+                selector.hide();
+            }
             let active = model.active() && pos != HudPosition::Hidden;
             if active != animating {
                 if active {
@@ -220,8 +236,16 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
             }
             let width = (((if words.is_empty() { 180. } else { 640. }) * scale) as i32)
                 .min(r.right - r.left);
-            let height = ((if words.is_empty() { 42. } else { 84. }) * scale) as i32;
-            let x = (r.left + r.right - width) / 2;
+            let geometry = Geometry::new(
+                scale,
+                width,
+                selector.attached(),
+                selector.extra_height(),
+                !words.is_empty(),
+                pos == HudPosition::Top,
+            );
+            let height = geometry.height;
+            let x = r.left + (r.right - r.left - width) / 2;
             let y = if pos == HudPosition::Top {
                 r.top + (12. * scale) as i32
             } else {
@@ -236,11 +260,19 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
                 height,
                 SWP_NOACTIVATE | SWP_NOREDRAW,
             );
-            paint(h, width, height, scale, font, &frame, &words, priming);
+            paint(h, width, &geometry, scale, font, &frame, &words, priming);
+            selector.show(
+                r,
+                x + geometry.button_x,
+                y + geometry.bar_y,
+                geometry.diameter,
+                scale,
+                pos == HudPosition::Top,
+            );
             if !visible {
                 ShowWindow(h, SW_SHOWNOACTIVATE);
                 visible = true;
-                paint(h, width, height, scale, font, &frame, &words, priming);
+                paint(h, width, &geometry, scale, font, &frame, &words, priming);
             }
             if let Some(t) = start.take() {
                 GdiFlush();
@@ -255,10 +287,82 @@ unsafe fn render(h: HWND, rx: mpsc::Receiver<Action>, mut pos: HudPosition) {
         }
     }
 }
+
+// Position the capsule and its round button as a single group. Subtitle width
+// changes the transparent canvas only, never the button's screen coordinates.
+struct Geometry {
+    bar_x: i32,
+    bar_y: i32,
+    bar_width: i32,
+    diameter: i32,
+    button_x: i32,
+    subtitle_y: i32,
+    height: i32,
+}
+
+impl Geometry {
+    fn new(scale: f32, width: i32, picker: bool, extra: i32, text: bool, top: bool) -> Self {
+        let px = |n: i32| (n as f32 * scale).round() as i32;
+        let diameter = px(selector::SIZE);
+        let bar_width = px(108);
+        let gap = px(5);
+        let group = bar_width + if picker { gap + diameter } else { 0 };
+        let bar_x = width / 2 - group / 2;
+        let button_x = bar_x + bar_width + gap;
+        let below = if text { px(42 + extra) } else { 0 };
+        let height = diameter + 2 * px(4) + below;
+        let bar_y = px(4) + if top { 0 } else { below };
+        let subtitle_y = if top {
+            bar_y + diameter + px(extra + 7)
+        } else {
+            px(3)
+        };
+        Self {
+            bar_x,
+            bar_y,
+            bar_width,
+            diameter,
+            button_x,
+            subtitle_y,
+            height,
+        }
+    }
+}
+
+#[test]
+fn picker_stays_aligned_when_text_arrives() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        for top in [true, false] {
+            for (text, extra) in [(false, 0), (true, 0), (true, 68)] {
+                let w = ((if text { 640. } else { 180. }) * scale) as i32;
+                let g = Geometry::new(scale, w, true, extra, text, top);
+                assert_eq!(
+                    g.button_x - g.bar_x - g.bar_width,
+                    (5. * scale).round() as i32
+                );
+                assert!((g.bar_x + g.button_x + g.diameter - w).abs() <= 1);
+                let inset = if top {
+                    g.bar_y
+                } else {
+                    g.height - g.bar_y - g.diameter
+                };
+                assert_eq!(inset, (4. * scale).round() as i32);
+                if text {
+                    let extension = (extra as f32 * scale).round() as i32;
+                    assert!(if top {
+                        g.subtitle_y > g.bar_y + g.diameter + extension
+                    } else {
+                        g.subtitle_y + ((36. * scale) as i32) < g.bar_y - extension
+                    });
+                }
+            }
+        }
+    }
+}
 unsafe fn paint(
     h: HWND,
     w: i32,
-    hgt: i32,
+    geometry: &Geometry,
     s: f32,
     font: HFONT,
     f: &DotFrame,
@@ -266,6 +370,7 @@ unsafe fn paint(
     priming: bool,
 ) {
     unsafe {
+        let hgt = geometry.height;
         let screen = GetDC(h);
         if screen.is_null() {
             return;
@@ -294,24 +399,19 @@ unsafe fn paint(
             brush,
         );
         let px = |v: f32| (v * s).round() as i32;
-        let cx = w / 2;
-        let cy = px(21.);
-        let half = px(if priming {
-            56.
-        } else {
-            (f.pose.width * 0.5).max(24.)
-        });
-        let rad = px(16.);
-        SetDCPenColor(dc, 0x473e37);
-        SetDCBrushColor(dc, 0x1c1715);
+        let cx = geometry.bar_x + geometry.bar_width / 2;
+        let cy = geometry.bar_y + geometry.diameter / 2;
+        let half = geometry.bar_width / 2 - px(6.);
+        SetDCPenColor(dc, 0x191919);
+        SetDCBrushColor(dc, 0);
         RoundRect(
             dc,
-            cx - half - px(6.),
-            cy - rad,
-            cx + half + px(6.),
-            cy + rad,
-            2 * rad,
-            2 * rad,
+            geometry.bar_x,
+            geometry.bar_y,
+            geometry.bar_x + geometry.bar_width,
+            geometry.bar_y + geometry.diameter,
+            geometry.diameter,
+            geometry.diameter,
         );
         SelectObject(dc, GetStockObject(NULL_PEN));
         let palette = dot_scope::palette(true, &f.pose, f.tuning.saturation);
@@ -382,11 +482,11 @@ unsafe fn paint(
             let mut rect = RECT {
                 left: 0,
                 right: w,
-                top: px(45.),
-                bottom: hgt - px(3.),
+                top: geometry.subtitle_y,
+                bottom: geometry.subtitle_y + px(36.),
             };
             SelectObject(dc, GetStockObject(DC_PEN));
-            SetDCBrushColor(dc, 0x211e1b);
+            SetDCBrushColor(dc, 0);
             RoundRect(
                 dc,
                 left - pad,

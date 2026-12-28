@@ -14,13 +14,20 @@ use crate::live::LiveSession;
 use crate::sound::{self, Tone};
 use crate::win::hotkey::{HotkeyEvent, HotkeyMonitor};
 use crate::win::paste::{CaptureWindow, WindowsPaster};
+use crate::{local, picker};
 
 const MAX_RECORDING_SAMPLES: usize = 16_000 * 60 * 5;
 const POST_RELEASE_TAIL: Duration = Duration::from_millis(60);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LIVE_START_GRACE: Duration = Duration::from_millis(45);
+const PICKER_LIVE_GRACE: Duration = Duration::from_millis(750);
 
 struct RecordingSession {
+    picker: Option<picker::Picker>,
+    route: Option<picker::Engine>,
+    local_model: Option<local::Model>,
+    local_preview: Option<local::Preview>,
+    cloud_cancel: CancelToken,
     capture: ActiveCapture,
     resampler: StreamingResampler,
     samples: Vec<f32>,
@@ -33,25 +40,92 @@ struct RecordingSession {
 }
 
 impl RecordingSession {
-    fn maybe_start_live(&mut self, config: &Config, cancel: &CancelToken) {
-        if self.live_attempted || self.started_at.elapsed() < LIVE_START_GRACE {
+    fn update_route(
+        &mut self,
+        selected: Option<picker::Engine>,
+        config: &Config,
+        cached: &mut Option<local::Model>,
+        interim_rx: &mut mpsc::Receiver<String>,
+        live_text: &LiveTextSender,
+    ) -> Result<(), String> {
+        let changed = self.route != selected;
+        let switched = changed && self.route.is_some();
+        if changed {
+            if switched {
+                self.cloud_cancel.cancel();
+                if let Some(live) = self.live.take() {
+                    live.cancel();
+                }
+                self.local_preview = None;
+                self.local_model = None;
+                self.samples.clear();
+                while self.capture.chunks.try_recv().is_ok() {}
+                self.resampler = StreamingResampler::new(self.capture.sample_rate)
+                    .map_err(|e| format!("{e:#}"))?;
+                let (tx, rx) = mpsc::channel();
+                self.interim_out = tx;
+                *interim_rx = rx;
+                live_text.show("");
+            }
+            self.route = selected;
+            self.started_at = Instant::now();
+            self.cloud_cancel = CancelToken::default();
+            self.live_attempted = false;
+        }
+        let is_local = selected.map_or(config.tinyasr.enabled, |engine| {
+            engine == picker::Engine::Telegram
+        });
+        if is_local {
+            let start = cached.is_some()
+                || switched
+                || !audio::should_discard(
+                    &self.samples[self.samples.len().saturating_sub(8_000)..],
+                );
+            if self.local_preview.is_none() && start {
+                let model = cached.get_or_insert_with(local::Model::default).clone();
+                self.local_model = Some(model.clone());
+                self.local_preview = Some(local::Preview::start(
+                    model,
+                    config.tinyasr.language,
+                    self.interim_out.clone(),
+                ));
+                if let Some(preview) = &self.local_preview {
+                    preview.push(&self.samples);
+                }
+            }
+        } else {
+            *cached = None;
+        }
+        Ok(())
+    }
+
+    fn maybe_start_live(&mut self, config: &Config) {
+        let delay = if self.picker.is_some() {
+            PICKER_LIVE_GRACE
+        } else {
+            LIVE_START_GRACE
+        };
+        if self.live_attempted || self.started_at.elapsed() < delay {
             return;
         }
         self.live_attempted = true;
         if !config.live.enabled {
             return;
         }
-        let Ok(profile) = config.active_profile() else {
+        let profile = match self.route {
+            Some(picker::Engine::Gemini) => picker::Engine::Gemini.profile(config).ok().flatten(),
+            Some(_) => None,
+            None if !config.tinyasr.enabled => config.active_profile().ok(),
+            None => None,
+        };
+        let Some(profile) = profile.filter(|p| p.provider == Provider::Gemini) else {
             return;
         };
-        if profile.provider != Provider::Gemini {
-            return;
-        }
         let session = LiveSession::start(
             profile,
             config.live.clone(),
             config.proxy.clone(),
-            cancel.clone(),
+            self.cloud_cancel.clone(),
             Some(self.interim_out.clone()),
         );
         if !self.samples.is_empty() {
@@ -81,10 +155,17 @@ impl RecordingSession {
             if let Some(live) = &self.live {
                 live.push_audio(slice);
             }
+            if let Some(preview) = &self.local_preview {
+                preview.push(slice);
+            }
         }
     }
 
     fn cancel(mut self) {
+        self.cloud_cancel.cancel();
+        if let Some(picker) = self.picker.take() {
+            picker.close();
+        }
         if let Some(live) = self.live.take() {
             live.cancel();
         }
@@ -140,7 +221,9 @@ pub fn run(
     });
     audio::init_endpoint_watcher();
 
-    if let Err(err) = config.active_profile() {
+    if !config.tinyasr.enabled
+        && let Err(err) = config.active_profile()
+    {
         tracing::warn!(%err, "no active API speech profile configured yet; edit config.json");
     }
 
@@ -158,7 +241,8 @@ pub fn run(
         mode = ?config.hotkey.mode,
         sound_theme = ?config.sound.theme,
         hud_position = ?config.hud.position,
-        live_enabled = config.live.enabled,
+        tinyasr = config.tinyasr.enabled,
+        live_enabled = !config.tinyasr.enabled && config.live.enabled,
         live_model = %config.live.model,
         live_mode = ?config.live.mode,
         proxy_mode = ?config.proxy.mode,
@@ -174,6 +258,8 @@ pub fn run(
 
     audio::warm_device(config.audio.device.clone());
     let mut recording: Option<RecordingSession> = None;
+    let picker = picker::Picker::default();
+    let mut cached_model = None;
     let mut next_job_id: u64 = 1;
     let cancel = CancelToken::default();
     // Each Live session publishes its interim lines here; the runtime hands them
@@ -214,6 +300,11 @@ pub fn run(
                         if config.audio.device != reloaded.audio.device {
                             audio::warm_device(reloaded.audio.device.clone());
                         }
+                        if reloaded.tinyasr.language != config.tinyasr.language
+                            || !reloaded.tinyasr.enabled
+                        {
+                            cached_model = None;
+                        }
                         config = reloaded;
                         tracing::info!("reloaded config.json");
                     }
@@ -225,8 +316,20 @@ pub fn run(
         }
 
         if let Some(session) = recording.as_mut() {
-            session.maybe_start_live(&config, &cancel);
-            if let Err(err) = session.drain_chunks(&hud) {
+            let selected = session.picker.as_ref().map(|p| p.view().selected);
+            let result = session
+                .update_route(
+                    selected,
+                    &config,
+                    &mut cached_model,
+                    &mut interim_rx,
+                    &live_text,
+                )
+                .and_then(|()| {
+                    session.maybe_start_live(&config);
+                    session.drain_chunks(&hud)
+                });
+            if let Err(err) = result {
                 tracing::error!(%err, "microphone capture stream failed");
                 if let Some(failed) = recording.take() {
                     failed.cancel();
@@ -271,6 +374,13 @@ pub fn run(
         };
 
         match event {
+            HotkeyEvent::Select(engine) => {
+                if let Some(session) = &recording
+                    && let Some(menu) = &session.picker
+                {
+                    menu.select(engine);
+                }
+            }
             HotkeyEvent::Start => {
                 tracing::info!("dictation hotkey start");
                 if recording.is_some() {
@@ -284,7 +394,12 @@ pub fn run(
                 live_text.begin();
                 sound::play_provisional_start();
                 match start_recording(config.audio.device.as_deref(), return_to, interim_tx) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        if config.hotkey.picker {
+                            picker.begin(&config);
+                            session.picker = Some(picker.clone());
+                            hud.picker(picker.clone());
+                        }
                         hud.send(HudEvent::Started);
                         recording = Some(session);
                     }
@@ -305,6 +420,9 @@ pub fn run(
                     sound::retract_start();
                     hud.send(HudEvent::Cancelled);
                 }
+                if config.hotkey.picker && picker.view().selected != picker::Engine::Telegram {
+                    cached_model = None;
+                }
             }
             HotkeyEvent::Stop => {
                 tracing::info!("dictation hotkey stop");
@@ -318,6 +436,9 @@ pub fn run(
                         &cancel,
                     );
                     live_text.end();
+                    if config.hotkey.picker && picker.view().selected != picker::Engine::Telegram {
+                        cached_model = None;
+                    }
                 }
             }
         }
@@ -349,6 +470,11 @@ fn start_recording(
         "recording started"
     );
     Ok(RecordingSession {
+        picker: None,
+        route: None,
+        local_model: None,
+        local_preview: None,
+        cloud_cancel: CancelToken::default(),
         capture,
         resampler,
         samples: Vec::with_capacity(16_000 * 10),
@@ -368,6 +494,13 @@ fn submit_recording(
     next_job_id: &mut u64,
     cancel: &CancelToken,
 ) {
+    let selected = session.picker.as_ref().map(|p| p.close());
+    if selected != session.route {
+        session.cancel();
+        hud.send(HudEvent::Discarded);
+        return;
+    }
+    let model = session.local_model.clone();
     let return_to = session.return_to;
     let (samples, live) = session.finish(hud);
     if audio::should_discard(&samples) {
@@ -381,7 +514,13 @@ fn submit_recording(
         return;
     }
 
-    let profile = match config.active_profile() {
+    let local = config.tinyasr;
+    let route = match selected {
+        Some(engine) => engine.profile(config),
+        None if local.enabled => Ok(None),
+        None => config.active_profile().map(Some),
+    };
+    let profile = match route {
         Ok(p) => p,
         Err(err) => {
             tracing::error!(%err, "cannot transcribe without an API profile");
@@ -411,71 +550,86 @@ fn submit_recording(
         .name(format!("hex-stt-{job_id}"))
         .spawn(move || {
             let started = Instant::now();
-            let was_live = live.is_some();
-            let enabled =
-                profile.provider == Provider::Gemini && fallback_to_rest && crate::gap::enabled();
-            let samples = std::sync::Arc::new(samples);
-            let primary = {
-                let p = profile.clone();
-                let proxy = proxy_cfg.clone();
-                let token = cancel.clone();
-                let audio = samples.clone();
-                move || match live {
-                    Some(session) => {
-                        let text = session.finish()?;
-                        if !text.trim().is_empty() {
-                            tracing::info!(
-                                job_id,
-                                audio_ms,
-                                finish_ms = started.elapsed().as_millis(),
-                                chars = text.chars().count(),
-                                "Gemini Live transcription succeeded"
-                            );
+            let outcome = if let Some(profile) = profile {
+                let was_live = live.is_some();
+                let enabled = selected.is_none()
+                    && profile.provider == Provider::Gemini
+                    && fallback_to_rest
+                    && crate::gap::enabled();
+                let samples = std::sync::Arc::new(samples);
+                let primary = {
+                    let p = profile.clone();
+                    let proxy = proxy_cfg.clone();
+                    let token = cancel.clone();
+                    let audio = samples.clone();
+                    move || match live {
+                        Some(session) => {
+                            let text = session.finish()?;
+                            if !text.trim().is_empty() {
+                                tracing::info!(
+                                    job_id,
+                                    audio_ms,
+                                    finish_ms = started.elapsed().as_millis(),
+                                    chars = text.chars().count(),
+                                    "Gemini Live transcription succeeded"
+                                );
+                            }
+                            if text.trim().is_empty() {
+                                Err("Gemini Live returned no text".into())
+                            } else {
+                                Ok(text)
+                            }
                         }
-                        Ok(text)
+                        None => cloud::transcribe(&p, &audio, &proxy, &token),
                     }
-                    None => cloud::transcribe(&p, &audio, &proxy, &token),
-                }
-            };
-            let outcome = if enabled {
-                let proxy = proxy_cfg.clone();
-                let token = cancel.clone();
-                let audio = samples.clone();
-                let lang = profile.language.clone();
-                let backup = move || {
-                    let p = crate::gap::profile(&lang)?;
-                    let t = Instant::now();
-                    let result = cloud::transcribe(&p, &audio, &proxy, &token);
-                    tracing::info!(
-                        job_id,
-                        elapsed_ms = t.elapsed().as_millis(),
-                        success = result.is_ok(),
-                        "GapGPT Whisper request finished"
-                    );
-                    result
                 };
-                crate::gap::choose(
-                    primary,
-                    backup,
-                    &cancel,
-                    crate::gap::SWITCH,
-                    Duration::from_secs(13 + audio_ms / 10_000),
-                )
-            } else {
-                primary()
-            };
-            if cancel.is_cancelled() {
-                return;
-            }
-            let outcome = match outcome {
-                Err(_) if was_live && fallback_to_rest => {
-                    tracing::warn!(
-                        job_id,
-                        "No transcript available; trying original Gemini REST fallback"
-                    );
-                    cloud::transcribe(&profile, &samples, &proxy_cfg, &cancel)
+                let outcome = if enabled {
+                    let proxy = proxy_cfg.clone();
+                    let token = cancel.clone();
+                    let audio = samples.clone();
+                    let lang = profile.language.clone();
+                    let backup = move || {
+                        let p = crate::gap::profile(&lang)?;
+                        let t = Instant::now();
+                        let result = cloud::transcribe(&p, &audio, &proxy, &token);
+                        tracing::info!(
+                            job_id,
+                            elapsed_ms = t.elapsed().as_millis(),
+                            success = result.is_ok(),
+                            "GapGPT Whisper request finished"
+                        );
+                        result
+                    };
+                    crate::gap::choose(
+                        primary,
+                        backup,
+                        &cancel,
+                        crate::gap::SWITCH,
+                        Duration::from_secs(13 + audio_ms / 10_000),
+                    )
+                } else {
+                    primary()
+                };
+                if cancel.is_cancelled() {
+                    return;
                 }
-                other => other,
+                match outcome {
+                    Err(_) if was_live && fallback_to_rest => {
+                        tracing::warn!(
+                            job_id,
+                            "No transcript available; trying original Gemini REST fallback"
+                        );
+                        cloud::transcribe(&profile, &samples, &proxy_cfg, &cancel)
+                    }
+                    other => other,
+                }
+            } else {
+                local::transcribe(
+                    &model.unwrap_or_default(),
+                    &samples,
+                    local.language,
+                    &cancel,
+                )
             };
             if cancel.is_cancelled() {
                 return;

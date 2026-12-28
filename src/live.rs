@@ -110,13 +110,11 @@ fn websocket_url(endpoint: &str) -> Result<String, String> {
     ))
 }
 
-fn build_setup_payload(profile: &Profile, live_cfg: &LiveConfig) -> Value {
+fn build_setup_payload(live_cfg: &LiveConfig) -> Value {
     let mut transcription = json!({
         "mode": live_cfg.mode.as_wire_str(),
+        "languageCodes": live_cfg.language_codes,
     });
-    if !profile.language.is_empty() {
-        transcription["languageCodes"] = json!([profile.language]);
-    }
     let vocab: Vec<&str> = live_cfg
         .custom_vocabulary
         .iter()
@@ -199,6 +197,7 @@ struct ServerReplyState {
     final_text: String,
     interim_text: String,
     has_final: bool,
+    final_revision: u64,
     /// Last interim line handed to the HUD, so repeats are not re-sent.
     published_interim: String,
     /// The first interim line of this session was logged once.
@@ -267,28 +266,23 @@ impl ServerReplyState {
                 .pointer("/inputTranscription/text")
                 .and_then(Value::as_str)
             {
-                self.has_final = true;
-                // The plate keeps the finished line until the plate hides.
-                if !final_t.trim().is_empty() {
-                    self.interim_text = final_t.to_string();
-                    self.publish_interim();
-                }
-                match mode {
-                    LiveTranscriptionMode::Smart => {
-                        // SMART mode emits the cumulative session transcript.
-                        self.final_text = final_t.to_string();
-                    }
-                    LiveTranscriptionMode::Verbatim => {
-                        if !final_t.is_empty() {
+                let final_t = final_t.trim();
+                if !final_t.is_empty() {
+                    self.has_final = true;
+                    self.final_revision += 1;
+                    match mode {
+                        LiveTranscriptionMode::Smart => self.final_text = final_t.to_owned(),
+                        LiveTranscriptionMode::Verbatim => {
                             if !self.final_text.is_empty()
-                                && !self.final_text.ends_with(char::is_whitespace)
-                                && !final_t.starts_with(char::is_whitespace)
+                                && !final_t.starts_with([',', '.', '!', '?', ':', ';'])
                             {
                                 self.final_text.push(' ');
                             }
                             self.final_text.push_str(final_t);
                         }
                     }
+                    self.interim_text.clone_from(&self.final_text);
+                    self.publish_interim();
                 }
             }
             if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(Value::as_array)
@@ -479,7 +473,7 @@ fn run_session(
         .ok_or_else(|| "Missing host in WebSocket URL".to_string())?
         .to_owned();
     let target_port = parsed_ws.port_or_known_default().unwrap_or(443);
-    let setup = build_setup_payload(profile, live_cfg);
+    let setup = build_setup_payload(live_cfg);
 
     let mut pcm_buf = Vec::with_capacity(PCM_CHUNK_SAMPLES * 4);
     let mut finished = false;
@@ -578,25 +572,38 @@ fn run_session(
     }
     send_json(&mut ws, &json!({ "realtimeInput": { "activityEnd": {} } }))?;
 
-    // Wait for finalized transcription + turnComplete.
+    // Transcribe Live can emit final input without a turnComplete event.
     let finish_deadline = Instant::now() + FINISH_TIMEOUT;
+    let mut settle = state
+        .has_final
+        .then(|| Instant::now() + Duration::from_secs(2));
     while !state.turn_complete {
         if cancel.is_cancelled() {
             let _ = ws.close(None);
             return Err("Dictation was cancelled".into());
         }
+        if settle.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
         if Instant::now() >= finish_deadline {
             if state.has_final || !state.interim_text.is_empty() {
-                tracing::warn!(
-                    "Gemini Live finish timed out waiting for turnComplete; using received transcript"
-                );
+                tracing::warn!("Gemini Live finish timed out; using received transcript");
                 break;
             }
             let _ = ws.close(None);
             return Err("Live API transcription timed out waiting for final transcript".into());
         }
         match ws.read() {
-            Ok(msg) => state.handle_message(msg, live_cfg.mode)?,
+            Ok(msg) => {
+                let before = state.final_revision;
+                state.handle_message(msg, live_cfg.mode)?;
+                if state.final_revision > before {
+                    if live_cfg.mode == LiveTranscriptionMode::Smart {
+                        break;
+                    }
+                    settle = Some(Instant::now() + Duration::from_millis(450));
+                }
+            }
             Err(ref e) if is_would_block(e) => {}
             Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break,
             Err(e) => {
@@ -615,6 +622,85 @@ fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_interim_stream_uses_auto_detection_and_ignores_empty_finals() {
+        assert_eq!(
+            build_setup_payload(&LiveConfig::default())["setup"]["inputAudioTranscription"]["languageCodes"],
+            json!([])
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut state = ServerReplyState {
+            interim_out: Some(tx),
+            ..Default::default()
+        };
+        for line in [
+            r#"{"serverContent":{"inputTranscription":{"text":""}}}"#,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"Hello"}}}"#,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"Hello from London"}}}"#,
+            r#"{"serverContent":{"inputTranscription":{"text":"Hello from London."}}}"#,
+        ] {
+            state
+                .handle_message(Message::Text(line.into()), LiveTranscriptionMode::Smart)
+                .unwrap();
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            ["Hello", "Hello from London", "Hello from London."]
+        );
+        assert_eq!(state.final_revision, 1);
+        assert!(!state.turn_complete);
+        assert_eq!(state.take_text(), "Hello from London.");
+    }
+
+    #[test]
+    #[ignore = "opt-in network test using the configured Gemini provider and a public synthetic English clip"]
+    fn configured_english_live_fixture() {
+        let path = std::env::var_os("HEX_LIVE_TEST_CONFIG").expect("set the test config path");
+        let raw = std::fs::read_to_string(path).unwrap();
+        let config: crate::config::Config = serde_json::from_str(&raw).unwrap();
+        let profile = crate::picker::Engine::Gemini
+            .profile(&config)
+            .unwrap()
+            .unwrap();
+        let pcm = std::fs::read("../lessac.pcm").unwrap();
+        let audio: Vec<_> = pcm
+            .chunks_exact(4)
+            .take(64_000)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let session = LiveSession::start(
+            profile,
+            config.live,
+            config.proxy,
+            CancelToken::default(),
+            Some(tx),
+        );
+        let mut english_before_release = false;
+        for chunk in audio.chunks(1600) {
+            session.push_audio(chunk);
+            std::thread::sleep(Duration::from_millis(100));
+            english_before_release |= rx.try_iter().any(|s| s.to_lowercase().contains("rainbow"));
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while !english_before_release
+            && let Ok(line) = rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            english_before_release = line.to_lowercase().contains("rainbow");
+        }
+        let final_text = session
+            .finish()
+            .expect("configured Live connection must accept the public audio fixture");
+        assert!(
+            english_before_release,
+            "English preview was absent before release"
+        );
+        assert!(
+            final_text.to_lowercase().contains("rainbow"),
+            "English final was absent"
+        );
+    }
 
     #[test]
     fn interim_transcripts_are_published_while_speaking() {

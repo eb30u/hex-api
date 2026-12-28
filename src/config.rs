@@ -67,6 +67,8 @@ pub enum HudPosition {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
+    #[serde(skip)]
+    pub picker: bool,
     pub trigger: HotkeyTrigger,
     pub alt: AltSide,
     pub mode: HotkeyMode,
@@ -75,6 +77,7 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            picker: false,
             trigger: HotkeyTrigger::CtrlWin,
             alt: AltSide::Left,
             mode: HotkeyMode::HoldOrDoubleTap,
@@ -163,6 +166,8 @@ pub struct LiveConfig {
     pub mode: LiveTranscriptionMode,
     /// Optional domain terms, names, or technical words (up to 1000).
     pub custom_vocabulary: Vec<String>,
+    /// Omit or leave empty for automatic spoken language detection.
+    pub language_codes: Vec<String>,
     /// Automatically fall back to REST `generateContent` if the Live session fails.
     pub fallback_to_rest: bool,
 }
@@ -174,6 +179,7 @@ impl Default for LiveConfig {
             model: "gemini-3.5-transcribe-live".into(),
             mode: LiveTranscriptionMode::Smart,
             custom_vocabulary: Vec::new(),
+            language_codes: Vec::new(),
             fallback_to_rest: true,
         }
     }
@@ -182,6 +188,7 @@ impl Default for LiveConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
+    pub tinyasr: crate::local::Settings,
     pub hotkey: HotkeyConfig,
     pub sound: SoundConfig,
     pub hud: HudConfig,
@@ -198,6 +205,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            tinyasr: Default::default(),
             hotkey: HotkeyConfig::default(),
             sound: SoundConfig::default(),
             hud: HudConfig::default(),
@@ -205,14 +213,14 @@ impl Default for Config {
             paste: PasteConfig::default(),
             live: LiveConfig::default(),
             proxy: ProxyConfig::default(),
-            import_hex_settings: true,
+            import_hex_settings: false,
             cloud_stt: cloud::Settings::default(),
         }
     }
 }
 
 impl Config {
-    /// Locate `config.json` next to the executable (or in the current directory).
+    /// Prefer the settings beside this copy of Hex.
     pub fn resolve_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
@@ -249,6 +257,10 @@ impl Config {
             default
         };
 
+        // v0.1 settings may contain only cloud profiles. Every installation
+        // includes the offline engine and starts with it selected.
+        config.hotkey.picker = true;
+        config.tinyasr.enabled = true;
         if config.cloud_stt.profiles.is_empty() && config.import_hex_settings {
             config.try_import_hex_settings();
         }
