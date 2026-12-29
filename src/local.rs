@@ -100,21 +100,53 @@ pub fn transcribe(
         return Err("cancelled".into());
     }
     let engine = model.get()?;
+    let mut result = String::new();
+    let mut start = 0;
+    let mut quiet = 0;
+    // A long pause lets a bilingual speaker switch languages between phrases.
+    if language == Language::Auto {
+        for (index, frame) in samples.chunks(320).enumerate() {
+            if frame.iter().map(|x| x * x).sum::<f32>() < 0.008 {
+                quiet += 1;
+            } else {
+                let edge = index * 320;
+                if quiet >= 23 && edge - start >= 24000 {
+                    let end = edge - 320 * 10;
+                    decode(engine, &samples[start..end], language, cancel, &mut result)?;
+                    start = end;
+                }
+                quiet = 0;
+            }
+        }
+    }
+    decode(engine, &samples[start..], language, cancel, &mut result)?;
+    Ok(result)
+}
+
+fn decode(
+    engine: &Engine,
+    samples: &[f32],
+    language: Language,
+    cancel: &CancelToken,
+    text: &mut String,
+) -> Result<(), String> {
+    if samples.len() < 1600 || cancel.is_cancelled() {
+        return Ok(());
+    }
     let Some(code) = engine.language(samples, language) else {
-        return Ok(String::new());
+        return Ok(());
     };
     tracing::info!(language = code, "TinyASR offline dictation");
     let mut decoder = Transcription::new(&engine.asr, &code, tinyasr::DEFAULT_BEAM)?;
     decoder.push(samples);
     decoder.finish();
-    let mut text = String::new();
     for words in decoder {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        append(&mut text, &words);
+        append(text, &words);
     }
-    Ok(text)
+    Ok(())
 }
 
 fn append(text: &mut String, words: &[tinyasr::Word]) {
@@ -361,4 +393,27 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires Persian and English PCM fixtures"]
+fn mixed_dictation() {
+    let mut samples = Vec::new();
+    for file in ["ganji", "lessac"] {
+        let bytes = std::fs::read(format!("../{file}.pcm")).unwrap();
+        samples.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|p| f32::from_le_bytes(p.try_into().unwrap())),
+        );
+        samples.extend(vec![0.; 12000]);
+    }
+    let text = transcribe(
+        &Model::default(),
+        &samples,
+        Language::Auto,
+        &CancelToken::default(),
+    )
+    .unwrap();
+    assert!(text.contains("رنگین") && text.to_lowercase().contains("rainbow"));
 }

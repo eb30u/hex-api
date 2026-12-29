@@ -48,6 +48,7 @@ const SESSION_INPUT_MS: u32 = 1_000;
 const HOOK_SILENCE_MS: u32 = 2_500;
 const HOOK_SILENCE_MAX_MS: u32 = 60_000;
 
+static WHEEL_HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static KEYBOARD_HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static FOLLOWUP_TIMER: AtomicUsize = AtomicUsize::new(0);
 static LAST_HOOK_EVENT_MS: AtomicU32 = AtomicU32::new(0);
@@ -58,6 +59,8 @@ static REARM_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotkeyEvent {
     Select(crate::picker::Engine),
+    Translate,
+    Recover,
     /// Alt pressed; recording & provisional thock sound should start.
     Start,
     /// Alt released or toggled off; finish recording and transcribe.
@@ -170,6 +173,7 @@ impl HotkeyMonitor {
                 if !active_hook.is_null() {
                     unsafe { UnhookWindowsHookEx(active_hook) };
                 }
+                set_wheel_hook(false);
                 clear_hook_state();
             })?;
 
@@ -338,7 +342,8 @@ enum HookAction {
 
 struct HookState {
     picker: bool,
-    consumed: [bool; 3],
+    consumed: [bool; 4],
+    command: Option<HotkeyEvent>,
     tx: SyncSender<HotkeyEvent>,
     trigger: HotkeyTrigger,
     side: AltSide,
@@ -364,7 +369,8 @@ impl HookState {
         Self {
             tx,
             picker: config.picker,
-            consumed: [false; 3],
+            consumed: [false; 4],
+            command: None,
             trigger: config.trigger,
             side: config.alt,
             mode: config.mode,
@@ -464,6 +470,14 @@ impl HookState {
         }
     }
 
+    fn translation_chord(&self) -> bool {
+        matches!(self.command, Some(HotkeyEvent::Translate))
+            && matches!(self.state, CaptureState::Held { .. })
+            && self.trigger_complete()
+            && self.shift_down()
+            && !self.alt_down()
+    }
+
     fn emit(&self, event: HotkeyEvent) {
         let _ = self.tx.try_send(event);
     }
@@ -471,6 +485,41 @@ impl HookState {
     fn on_key(&mut self, vk: u16, is_down: bool, time: u32) -> HookAction {
         let was_alt_down = self.target_alt_down();
         self.update_modifier(vk, is_down, time);
+
+        let picker_chord = self.picker && self.trigger == HotkeyTrigger::CtrlWin;
+        // A command added to the second tap is a hold, not a hands-free lock.
+        if picker_chord
+            && is_down
+            && self.trigger_complete()
+            && !self.alt_down()
+            && self.state == CaptureState::Locked
+            && self.suppressed_until_release
+            && matches!(vk, VK_LSHIFT | VK_RSHIFT | 0x5A)
+        {
+            self.state = CaptureState::Held { pressed_at: time };
+            self.suppressed_until_release = false;
+        }
+        if picker_chord
+            && is_down
+            && !self.alt_down()
+            && self.trigger_complete()
+            && self.shift_down()
+            && (self.is_trigger_vk(vk) || matches!(vk, VK_LSHIFT | VK_RSHIFT))
+        {
+            if !self.suppressed_until_release && self.state != CaptureState::Locked {
+                if !matches!(self.state, CaptureState::Held { .. }) {
+                    self.state = CaptureState::Held { pressed_at: time };
+                    self.mask_win_release = true;
+                    self.emit(HotkeyEvent::Start);
+                }
+                if self.command.is_none() {
+                    self.command = Some(HotkeyEvent::Translate);
+                    self.emit(HotkeyEvent::Translate);
+                }
+            }
+            // Let Windows see both Shift transitions, including Shift pressed first.
+            return HookAction::Pass;
+        }
 
         if self.is_trigger_vk(vk) {
             // AltGr check: Right Alt paired with a just-pressed Left Ctrl.
@@ -513,8 +562,8 @@ impl HookState {
         }
 
         // Keep key repeat and the matching key-up out of the foreground application.
-        if self.picker && self.trigger == HotkeyTrigger::CtrlWin && (0x31..=0x33).contains(&vk) {
-            let i = (vk - 0x31) as usize;
+        if picker_chord && matches!(vk, 0x31..=0x33 | 0x5A) {
+            let i = if vk == 0x5A { 3 } else { (vk - 0x31) as usize };
             if self.consumed[i] {
                 self.consumed[i] = is_down;
                 return HookAction::Consume;
@@ -525,13 +574,21 @@ impl HookState {
                 && matches!(self.state, CaptureState::Held { .. })
             {
                 self.consumed[i] = true;
-                self.emit(HotkeyEvent::Select(crate::picker::Engine::ALL[i]));
+                if i == 3 {
+                    if self.command.is_none() {
+                        self.command = Some(HotkeyEvent::Recover);
+                        self.emit(HotkeyEvent::Recover);
+                    }
+                } else {
+                    self.emit(HotkeyEvent::Select(crate::picker::Engine::ALL[i]));
+                }
                 return HookAction::Consume;
             }
         }
 
         // Escape cancels an active recording (especially when locked/toggled).
         if vk == VK_ESCAPE && is_down && self.state != CaptureState::Idle {
+            self.command = None;
             self.state = CaptureState::Idle;
             self.suppressed_until_release = self.trigger_any_down();
             self.mask_win_release = false;
@@ -547,6 +604,7 @@ impl HookState {
     }
 
     fn abort_chord(&mut self) {
+        self.command = None;
         self.state = CaptureState::Idle;
         self.suppressed_until_release = true;
         self.mask_win_release = false;
@@ -624,6 +682,12 @@ impl HookState {
             return;
         }
         if let CaptureState::Held { pressed_at } = self.state {
+            if self.command.take().is_some() {
+                self.state = CaptureState::Idle;
+                self.suppressed_until_release = self.trigger_any_down();
+                self.emit(HotkeyEvent::Stop);
+                return;
+            }
             let held_ms = time.saturating_sub(pressed_at);
             if held_ms <= CHORD_GRACE_MS {
                 // Very brief tap: if HoldOrDoubleTap, allow second tap to lock; otherwise cancel.
@@ -706,6 +770,61 @@ fn with_state<R>(f: impl FnOnce(&mut HookState) -> R) -> Option<R> {
     None
 }
 
+// Installed and removed on the keyboard hook thread, only for a held translation chord.
+fn set_wheel_hook(active: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WH_MOUSE_LL;
+    let old = WHEEL_HOOK.load(Ordering::Relaxed);
+    if active && old.is_null() {
+        let h = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), ptr::null_mut(), 0) };
+        WHEEL_HOOK.store(h, Ordering::Relaxed);
+    } else if !active && !old.is_null() {
+        unsafe { UnhookWindowsHookEx(old) };
+        WHEEL_HOOK.store(ptr::null_mut(), Ordering::Relaxed);
+    }
+}
+
+fn wheel_params(data: u32, x: i32, y: i32, buttons: u16) -> (WPARAM, LPARAM) {
+    let wp = (data & 0xffff0000) | u32::from(buttons & 0x73);
+    let lp = (x as u16 as u32) | ((y as u16 as u32) << 16);
+    (wp as WPARAM, lp as LPARAM)
+}
+
+unsafe extern "system" fn wheel_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        LLMHF_INJECTED, MSLLHOOKSTRUCT, PostMessageW, WM_MOUSEWHEEL, WindowFromPoint,
+    };
+    if code == HC_ACTION as i32 && w as u32 == WM_MOUSEWHEEL && l != 0 {
+        let event = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
+        if event.flags & LLMHF_INJECTED == 0
+            && with_state(|st| st.translation_chord()) == Some(true)
+        {
+            let target = unsafe { WindowFromPoint(event.pt) };
+            if !target.is_null() {
+                let mut buttons = 0;
+                for (key, mask) in [
+                    (VK_LBUTTON, 1),
+                    (VK_RBUTTON, 2),
+                    (VK_MBUTTON, 16),
+                    (VK_XBUTTON1, 32),
+                    (VK_XBUTTON2, 64),
+                ] {
+                    if unsafe { GetAsyncKeyState(key.into()) } < 0 {
+                        buttons |= mask;
+                    }
+                }
+                let (wp, lp) = wheel_params(event.mouseData, event.pt.x, event.pt.y, buttons);
+                if unsafe { PostMessageW(target, WM_MOUSEWHEEL, wp, lp) } != 0 {
+                    return 1;
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, w, l) }
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let now = unsafe { GetTickCount() };
     LAST_HOOK_EVENT_MS.store(now, Ordering::Relaxed);
@@ -724,7 +843,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 } else {
                     info.time
                 };
-                match with_state(|st| st.on_key(vk, is_down, time)) {
+                let result = with_state(|st| {
+                    let action = st.on_key(vk, is_down, time);
+                    (action, st.translation_chord())
+                });
+                if let Some((_, active)) = &result {
+                    set_wheel_hook(*active);
+                }
+                match result.map(|(action, _)| action) {
                     Some(HookAction::MaskRelease) if replay_masked_release(info) => return 1,
                     Some(HookAction::Consume) => return 1,
                     Some(HookAction::GuardAlt) => inject_alt_menu_guard_tap(),
@@ -816,6 +942,99 @@ mod tests {
 
     fn drain(rx: &Receiver<HotkeyEvent>) -> Vec<HotkeyEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn vertical_scroll_preserves_delta_buttons_and_signed_screen_position() {
+        for delta in [-120i16, -15, 15, 120] {
+            let (wp, lp) = wheel_params((delta as u32) << 16, -1920, -23, 0x7f);
+            assert_eq!((wp >> 16) as i16, delta);
+            assert_eq!(wp & 0xffff, 0x73);
+            assert_eq!(lp as i16, -1920);
+            assert_eq!((lp >> 16) as i16, -23);
+        }
+    }
+
+    #[test]
+    fn translate_in_any_modifier_order_once() {
+        let c = VK_LCONTROL;
+        let w = VK_RWIN;
+        for shift in [VK_LSHIFT, VK_RSHIFT] {
+            for keys in [
+                [c, w, shift],
+                [w, c, shift],
+                [shift, w, c],
+                [shift, c, w],
+                [w, shift, c],
+                [c, shift, w],
+            ] {
+                let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+                st.picker = true;
+                for key in keys {
+                    assert!(!st.translation_chord());
+                    st.on_key(key, true, 100);
+                }
+                st.on_key(shift, true, 105);
+                assert!(st.translation_chord());
+                for key in keys.into_iter().rev() {
+                    st.on_key(key, false, 650);
+                    assert!(!st.translation_chord());
+                }
+                assert_eq!(
+                    drain(&rx),
+                    vec![
+                        HotkeyEvent::Start,
+                        HotkeyEvent::Translate,
+                        HotkeyEvent::Stop
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_on_second_tap_ends_on_release() {
+        for (vk, command) in [
+            (VK_LSHIFT, HotkeyEvent::Translate),
+            (0x5A, HotkeyEvent::Recover),
+        ] {
+            let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+            st.picker = true;
+            st.on_key(VK_LCONTROL, true, 10);
+            st.on_key(VK_LWIN, true, 20);
+            st.on_key(VK_LWIN, false, 120);
+            st.on_key(VK_LCONTROL, false, 130);
+            drain(&rx);
+            st.on_key(VK_LWIN, true, 200);
+            st.on_key(VK_LCONTROL, true, 210);
+            st.on_key(vk, true, 230);
+            st.on_key(vk, false, 450);
+            st.on_key(VK_LWIN, false, 480);
+            assert_eq!(
+                drain(&rx),
+                vec![HotkeyEvent::Start, command, HotkeyEvent::Stop]
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_consumes_repeat_and_preserves_undo() {
+        let (mut st, rx) = ctrl_win_state(HotkeyMode::HoldOrDoubleTap);
+        st.picker = true;
+        st.on_key(VK_LCONTROL, true, 10);
+        assert_eq!(st.on_key(0x5A, true, 11), HookAction::Pass);
+        st.on_key(0x5A, false, 12);
+        st.on_key(VK_LWIN, true, 20);
+        for at in [21, 25, 30] {
+            assert_eq!(st.on_key(0x5A, true, at), HookAction::Consume);
+        }
+        st.on_key(VK_LCONTROL, false, 35);
+        assert_eq!(st.on_key(0x5A, false, 36), HookAction::Consume);
+        st.on_key(VK_LWIN, false, 40);
+        assert_eq!(
+            drain(&rx),
+            vec![HotkeyEvent::Start, HotkeyEvent::Recover, HotkeyEvent::Stop]
+        );
     }
 
     #[test]

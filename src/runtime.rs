@@ -14,7 +14,7 @@ use crate::live::LiveSession;
 use crate::sound::{self, Tone};
 use crate::win::hotkey::{HotkeyEvent, HotkeyMonitor};
 use crate::win::paste::{CaptureWindow, WindowsPaster};
-use crate::{local, picker};
+use crate::{dictation, local, picker};
 
 const MAX_RECORDING_SAMPLES: usize = 16_000 * 60 * 5;
 const POST_RELEASE_TAIL: Duration = Duration::from_millis(60);
@@ -23,6 +23,9 @@ const LIVE_START_GRACE: Duration = Duration::from_millis(45);
 const PICKER_LIVE_GRACE: Duration = Duration::from_millis(750);
 
 struct RecordingSession {
+    translate: bool,
+    recover: bool,
+    dictionary: dictation::Dictionary,
     picker: Option<picker::Picker>,
     route: Option<picker::Engine>,
     local_model: Option<local::Model>,
@@ -235,14 +238,17 @@ pub fn run(
         }
     };
 
+    let picker = picker::Picker::for_user(&config);
+    let selected = picker.view().selected;
     tracing::info!(
+        selected = ?selected,
         trigger = ?config.hotkey.trigger,
         alt = ?config.hotkey.alt,
         mode = ?config.hotkey.mode,
         sound_theme = ?config.sound.theme,
         hud_position = ?config.hud.position,
-        tinyasr = config.tinyasr.enabled,
-        live_enabled = !config.tinyasr.enabled && config.live.enabled,
+        tinyasr = selected == picker::Engine::Telegram,
+        live_enabled = selected == picker::Engine::Gemini && config.live.enabled,
         live_model = %config.live.model,
         live_mode = ?config.live.mode,
         proxy_mode = ?config.proxy.mode,
@@ -258,7 +264,6 @@ pub fn run(
 
     audio::warm_device(config.audio.device.clone());
     let mut recording: Option<RecordingSession> = None;
-    let picker = picker::Picker::default();
     let mut cached_model = None;
     let mut next_job_id: u64 = 1;
     let cancel = CancelToken::default();
@@ -268,7 +273,14 @@ pub fn run(
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(words) = interim_rx.try_recv() {
-            live_text.show(&words);
+            if let Some(session) = &recording {
+                let line = session.dictionary.apply(&words);
+                if session.translate {
+                    live_text.show(&format!("EN · {line}"));
+                } else {
+                    live_text.show(&line);
+                }
+            }
         }
 
         if recording.is_none() && last_config_check.elapsed() >= CONFIG_POLL_INTERVAL {
@@ -317,18 +329,23 @@ pub fn run(
 
         if let Some(session) = recording.as_mut() {
             let selected = session.picker.as_ref().map(|p| p.view().selected);
-            let result = session
-                .update_route(
-                    selected,
-                    &config,
-                    &mut cached_model,
-                    &mut interim_rx,
-                    &live_text,
-                )
-                .and_then(|()| {
-                    session.maybe_start_live(&config);
-                    session.drain_chunks(&hud)
-                });
+            let result = if session.recover {
+                while session.capture.chunks.try_recv().is_ok() {}
+                Ok(())
+            } else {
+                session
+                    .update_route(
+                        selected,
+                        &config,
+                        &mut cached_model,
+                        &mut interim_rx,
+                        &live_text,
+                    )
+                    .and_then(|()| {
+                        session.maybe_start_live(&config);
+                        session.drain_chunks(&hud)
+                    })
+            };
             if let Err(err) = result {
                 tracing::error!(%err, "microphone capture stream failed");
                 if let Some(failed) = recording.take() {
@@ -374,6 +391,38 @@ pub fn run(
         };
 
         match event {
+            HotkeyEvent::Translate => {
+                if let Some(session) = &mut recording {
+                    let offline = session.picker.as_ref().map(|p| p.view().selected)
+                        == Some(picker::Engine::Telegram);
+                    if offline || picker::Engine::Gemini.profile(&config).is_ok() {
+                        session.translate = !session.translate;
+                        live_text.show(if session.translate && offline {
+                            "EN · ترجمهٔ آفلاین"
+                        } else if session.translate {
+                            "EN · ترجمه به انگلیسی"
+                        } else {
+                            "دیکته"
+                        });
+                    } else {
+                        live_text.show("برای ترجمه کلید Gemini لازم است");
+                    }
+                }
+            }
+            HotkeyEvent::Recover => {
+                if let Some(session) = recording.as_mut() {
+                    session.recover = true;
+                    session.cloud_cancel.cancel();
+                    if let Some(live) = session.live.take() {
+                        live.cancel();
+                    }
+                    session.local_preview = None;
+                    session.live_attempted = true;
+                    session.interim_out = mpsc::channel().0;
+                    interim_rx = mpsc::channel().1;
+                    live_text.show("بازیابی محلی · کلیدها را رها کنید");
+                }
+            }
             HotkeyEvent::Select(engine) => {
                 if let Some(session) = &recording
                     && let Some(menu) = &session.picker
@@ -470,6 +519,9 @@ fn start_recording(
         "recording started"
     );
     Ok(RecordingSession {
+        translate: false,
+        recover: false,
+        dictionary: dictation::Dictionary::load(),
         picker: None,
         route: None,
         local_model: None,
@@ -495,6 +547,43 @@ fn submit_recording(
     cancel: &CancelToken,
 ) {
     let selected = session.picker.as_ref().map(|p| p.close());
+    let dictionary = session.dictionary.clone();
+    if session.recover {
+        let target = session.return_to;
+        session.cancel();
+        let job_id = *next_job_id;
+        *next_job_id += 1;
+        hud.send(HudEvent::Submitted { job_id });
+        let hud = hud.clone();
+        let paste = config.paste.clone();
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let result = dictation::retry(|audio| {
+                let text = local::transcribe(
+                    &local::Model::default(),
+                    audio,
+                    local::Language::Auto,
+                    &cancel,
+                )?;
+                if text.trim().is_empty() || cancel.is_cancelled() {
+                    return Err("No speech recovered".into());
+                }
+                WindowsPaster::new()
+                    .and_then(|mut p| p.deliver(&dictionary.apply(&text), target, &paste))
+                    .map_err(|_| "Recovery paste failed".to_owned())
+            });
+            if result.is_ok() {
+                hud.send(HudEvent::JobCompleted { job_id });
+            } else {
+                sound::play(Tone::Error);
+                hud.send(HudEvent::JobFailed { job_id });
+            }
+        });
+        return;
+    }
+    let offline = session.translate && selected == Some(picker::Engine::Telegram);
+    let translation = (session.translate && !offline)
+        .then(|| picker::Engine::Gemini.profile(config));
     if selected != session.route {
         session.cancel();
         hud.send(HudEvent::Discarded);
@@ -523,6 +612,7 @@ fn submit_recording(
     let profile = match route {
         Ok(p) => p,
         Err(err) => {
+            dictation::keep(&samples);
             tracing::error!(%err, "cannot transcribe without an API profile");
             if let Some(live) = live {
                 live.cancel();
@@ -550,13 +640,13 @@ fn submit_recording(
         .name(format!("hex-stt-{job_id}"))
         .spawn(move || {
             let started = Instant::now();
+            let samples = std::sync::Arc::new(samples);
             let outcome = if let Some(profile) = profile {
                 let was_live = live.is_some();
                 let enabled = selected.is_none()
                     && profile.provider == Provider::Gemini
                     && fallback_to_rest
                     && crate::gap::enabled();
-                let samples = std::sync::Arc::new(samples);
                 let primary = {
                     let p = profile.clone();
                     let proxy = proxy_cfg.clone();
@@ -634,6 +724,23 @@ fn submit_recording(
             if cancel.is_cancelled() {
                 return;
             }
+            let outcome = outcome.and_then(|text| {
+                let clean = dictionary.apply(&text);
+                if clean.trim().is_empty() {
+                    return Err("No transcript".into());
+                }
+                if offline {
+                    return crate::offline::translate(&clean, &cancel);
+                }
+                if let Some(profile) = translation {
+                    let profile = profile?.ok_or("Missing translation profile")?;
+                    return cloud::translate(profile, &clean, &proxy_cfg, &cancel);
+                }
+                Ok(clean)
+            });
+            if cancel.is_cancelled() {
+                return;
+            }
             match outcome {
                 Ok(text) => {
                     tracing::info!(
@@ -644,7 +751,8 @@ fn submit_recording(
                         "transcription completed"
                     );
                     if text.trim().is_empty() {
-                        hud.send(HudEvent::JobCompleted { job_id });
+                        dictation::keep(&samples);
+                        hud.send(HudEvent::JobFailed { job_id });
                         return;
                     }
                     match WindowsPaster::new()
@@ -654,6 +762,7 @@ fn submit_recording(
                             hud.send(HudEvent::JobCompleted { job_id });
                         }
                         Err(err) => {
+                            dictation::keep(&samples);
                             tracing::error!(job_id, %err, "failed to paste transcript");
                             sound::play(Tone::Error);
                             hud.send(HudEvent::JobFailed { job_id });
@@ -661,6 +770,7 @@ fn submit_recording(
                     }
                 }
                 Err(err) => {
+                    dictation::keep(&samples);
                     tracing::error!(job_id, %err, "transcription failed");
                     sound::play(Tone::Error);
                     hud.send(HudEvent::JobFailed { job_id });

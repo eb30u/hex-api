@@ -3,10 +3,12 @@
 mod audio;
 mod cloud;
 mod config;
+mod dictation;
 mod gap;
 mod hud;
 mod live;
 mod local;
+mod offline;
 mod picker;
 mod proxy;
 mod runtime;

@@ -2,12 +2,16 @@ use crate::{
     cloud::{Profile, Provider},
     config::Config,
 };
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Engine {
     Gap,
     Gemini,
+    #[default]
     Telegram,
 }
 
@@ -57,39 +61,80 @@ pub struct View {
 
 // The hook and UI only exchange the provider, never credentials or audio.
 #[derive(Clone)]
-pub struct Picker(Arc<Mutex<View>>);
+pub struct Picker {
+    state: Arc<Mutex<View>>,
+    preference: Option<PathBuf>,
+}
 
 impl Default for Picker {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(View {
-            selected: Engine::Telegram,
-            available: [false, false, true],
-            active: false,
-        })))
+        Self::restore(None)
     }
 }
 
 impl Picker {
+    pub fn for_user(config: &Config) -> Self {
+        let path = dirs::data_local_dir().map(|dir| dir.join("Hex API/last-model.json"));
+        let picker = Self::restore(path);
+        picker.refresh(config, false);
+        picker
+    }
+
+    fn restore(preference: Option<PathBuf>) -> Self {
+        let selected = preference
+            .as_ref()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self {
+            state: Arc::new(Mutex::new(View {
+                selected,
+                available: [false, false, true],
+                active: false,
+            })),
+            preference,
+        }
+    }
+
+    fn save(&self, engine: Engine) -> std::io::Result<()> {
+        let Some(path) = &self.preference else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(&engine)?)?;
+        fs::rename(tmp, path)
+    }
+
     pub fn begin(&self, config: &Config) {
-        let mut state = self.0.lock().unwrap();
+        self.refresh(config, true);
+    }
+
+    fn refresh(&self, config: &Config, active: bool) {
+        let mut state = self.state.lock().unwrap();
         state.available = [crate::gap::enabled(), gemini(config).is_some(), true];
         let last = state.selected;
         if !state.enabled(last) {
             state.selected = Engine::Telegram;
         }
-        state.active = true;
+        state.active = active;
     }
     pub fn view(&self) -> View {
-        *self.0.lock().unwrap()
+        *self.state.lock().unwrap()
     }
     pub fn select(&self, engine: Engine) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         if s.active && s.enabled(engine) {
             s.selected = engine;
+            if let Err(err) = self.save(engine) {
+                tracing::warn!(%err, "could not remember speech model");
+            }
         }
     }
     pub fn close(&self) -> Engine {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         s.active = false;
         s.selected
     }
@@ -104,6 +149,35 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remember_explicit_choices_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("hex-model-test-{}", std::process::id()));
+        let path = dir.join("model.json");
+        let restart = || Picker::restore(Some(path.clone()));
+        let mut picker = restart();
+        for engine in [
+            Engine::Gemini,
+            Engine::Gap,
+            Engine::Telegram,
+            Engine::Gemini,
+        ] {
+            picker.begin(&Config::default());
+            picker.state.lock().unwrap().available = [true; 3];
+            picker.select(engine);
+            picker.close();
+            picker = restart();
+            assert_eq!(picker.view().selected, engine);
+        }
+        picker.begin(&Config::default());
+        assert_eq!(picker.view().selected, Engine::Telegram);
+        picker.select(Engine::Gemini);
+        assert_eq!(picker.view().selected, Engine::Telegram);
+        fs::write(&path, "invalid").unwrap();
+        assert_eq!(restart().view().selected, Engine::Telegram);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn local_release_cannot_use_cloud_or_switch_late() {
